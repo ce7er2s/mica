@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -41,11 +42,15 @@ type Shell struct {
 	waitErr error
 	status  *int32
 
-	buf       []byte
-	maxBuffer int
-	events    []ShellEvent
-	notify    chan struct{}
-	done      chan struct{}
+	buf          []byte
+	maxBuffer    int
+	events       []ShellEvent
+	sudoPassword []byte
+	sudoArmed    bool
+	sudoAwaiting bool
+	scanBuf      []byte
+	notify       chan struct{}
+	done         chan struct{}
 }
 
 func (s *Session) OpenShell(ctx context.Context, cols, rows uint32) (*Shell, error) {
@@ -65,7 +70,7 @@ func (s *Session) OpenShell(ctx context.Context, cols, rows uint32) (*Shell, err
 	args := s.sshArgs("-tt", "-S", s.controlPath, "-o", "BatchMode=yes", s.alias)
 	cmd := exec.Command(s.sshBinary, args...)
 	cmd.Env = withDefaultTerm(os.Environ())
-	sh, err := newShell(id, cmd, s, cols, rows, 1<<20)
+	sh, err := newShellWithSudo(id, cmd, s, cols, rows, 1<<20, s.sudoPassword)
 	if err != nil {
 		return nil, toolerr.WithDetails("exec_failed", "failed to start shell", map[string]any{"error": err.Error()})
 	}
@@ -89,6 +94,10 @@ func withDefaultTerm(env []string) []string {
 }
 
 func newShell(id string, cmd *exec.Cmd, sess *Session, cols, rows uint32, maxBuffer int) (*Shell, error) {
+	return newShellWithSudo(id, cmd, sess, cols, rows, maxBuffer, nil)
+}
+
+func newShellWithSudo(id string, cmd *exec.Cmd, sess *Session, cols, rows uint32, maxBuffer int, sudoPassword []byte) (*Shell, error) {
 	if maxBuffer <= 0 {
 		maxBuffer = 1 << 20
 	}
@@ -97,15 +106,16 @@ func newShell(id string, cmd *exec.Cmd, sess *Session, cols, rows uint32, maxBuf
 		return nil, err
 	}
 	sh := &Shell{
-		id:        id,
-		session:   sess,
-		ptmx:      ptmx,
-		cmd:       cmd,
-		cols:      cols,
-		rows:      rows,
-		maxBuffer: maxBuffer,
-		notify:    make(chan struct{}, 1),
-		done:      make(chan struct{}),
+		id:           id,
+		session:      sess,
+		ptmx:         ptmx,
+		cmd:          cmd,
+		cols:         cols,
+		rows:         rows,
+		maxBuffer:    maxBuffer,
+		sudoPassword: append([]byte(nil), sudoPassword...),
+		notify:       make(chan struct{}, 1),
+		done:         make(chan struct{}),
 	}
 	go sh.readLoop()
 	return sh, nil
@@ -131,14 +141,56 @@ func (s *Shell) readLoop() {
 }
 
 func (s *Shell) appendOutput(p []byte) {
+	inject := false
 	s.mu.Lock()
 	s.buf = append(s.buf, p...)
 	if len(s.buf) > s.maxBuffer {
 		drop := len(s.buf) - s.maxBuffer
 		s.buf = append([]byte(nil), s.buf[drop:]...)
 	}
+	if len(s.sudoPassword) > 0 {
+		if s.sudoArmed || s.sudoAwaiting {
+			s.scanBuf = append(s.scanBuf, p...)
+			if len(s.scanBuf) > 4096 {
+				s.scanBuf = append([]byte(nil), s.scanBuf[len(s.scanBuf)-4096:]...)
+			}
+			if looksLikeSudoPrompt(string(s.scanBuf)) {
+				if s.sudoArmed {
+					s.sudoArmed = false
+					s.sudoAwaiting = true
+					s.scanBuf = nil
+					inject = true
+				} else if s.sudoAwaiting {
+					s.sudoAwaiting = false
+					s.scanBuf = nil
+					msg := "sudo prompt repeated after password submission"
+					s.events = append(s.events, ShellEvent{Type: "sudo_auth_failed", Message: &msg})
+				}
+			}
+		}
+	}
 	s.mu.Unlock()
+	if inject {
+		s.writeMu.Lock()
+		_, _ = s.ptmx.Write(append(append([]byte(nil), s.sudoPassword...), '\n'))
+		s.writeMu.Unlock()
+		s.pushEvent(ShellEvent{Type: "sudo_password_injected"})
+	}
 	s.signal()
+}
+
+func looksLikeSudoPrompt(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "[sudo] password for") || strings.Contains(lower, "sudo password") {
+		return true
+	}
+	for _, line := range strings.Split(lower, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "password for ") && strings.HasSuffix(t, ":") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Shell) finish(err error) {
@@ -178,6 +230,18 @@ func (s *Shell) Write(data string, handleSudo bool) (uint32, bool, error) {
 		s.mu.Unlock()
 		return 0, false, toolerr.New("shell_closed", "shell channel is closed")
 	}
+	sudoArmed := false
+	noCredentialsEvent := false
+	if handleSudo {
+		if len(s.sudoPassword) > 0 {
+			s.sudoArmed = true
+			s.sudoAwaiting = false
+			s.scanBuf = nil
+			sudoArmed = true
+		} else {
+			noCredentialsEvent = true
+		}
+	}
 	s.mu.Unlock()
 
 	s.writeMu.Lock()
@@ -187,10 +251,7 @@ func (s *Shell) Write(data string, handleSudo bool) (uint32, bool, error) {
 		return 0, false, toolerr.WithDetails("exec_failed", "write to shell failed", map[string]any{"error": err.Error()})
 	}
 	s.touch()
-	sudoArmed := false
-	if handleSudo {
-		// Sudo password injection is enabled with the auth/sudo feature.
-		// Without a stored password the write still succeeds but nothing is armed.
+	if noCredentialsEvent {
 		msg := "sudo credentials are not configured for this shell"
 		s.pushEvent(ShellEvent{Type: "sudo_credentials_unavailable", Message: &msg})
 	}

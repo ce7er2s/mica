@@ -138,10 +138,10 @@ failure instead of locking the account. If there is no `sudo_password`, the
 write is not armed and no password is sent; a read result may include a warning
 event.
 
-Prompt recognition prefers a unique `SUDO_PROMPT` marker initialized in the
-shell environment when a shell is opened with sudo support. That makes normal
-`sudo` print an exact sentinel. The fallback is matching common sudo prompt
-patterns such as `[sudo] password for ...:` and `Password:`.
+Prompt recognition matches common sudo prompt patterns such as
+`[sudo] password for ...:` and `password for ...:`. A unique `SUDO_PROMPT`
+marker could make this deterministic later; it is not required for the initial
+implementation.
 
 The interceptor never auto-answers generic password prompts when not armed or
 when the prompt does not look like sudo. This avoids leaking the sudo password

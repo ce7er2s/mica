@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"sort"
 	"strings"
@@ -49,8 +50,30 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	}
 	s.touch()
 
+	sudoMode := "none"
+	commandScript := req.Command
+	var sudoStdin []byte
 	if req.HandleSudo {
-		return ExecResult{}, toolerr.New("sudo_credentials_unavailable", "sudo password is not configured for this session")
+		if len(req.Stdin) > 0 {
+			return ExecResult{}, toolerr.New("unsupported_argument_combination", "handle_sudo with non-empty stdin is not supported")
+		}
+		if !s.isRootSession() {
+			if len(s.sudoPassword) == 0 {
+				return ExecResult{}, toolerr.New("sudo_credentials_unavailable", "sudo password is not configured for this session")
+			}
+			cached, err := s.sudoCachedLocked(ctx)
+			if err != nil {
+				return ExecResult{}, err
+			}
+			if cached {
+				sudoMode = "cached"
+				commandScript = "sudo -n -- sh -c " + shellQuote(req.Command)
+			} else {
+				sudoMode = "password"
+				commandScript = "sudo -S -p '' -- sh -c " + shellQuote(req.Command)
+				sudoStdin = append(append([]byte(nil), s.sudoPassword...), '\n')
+			}
+		}
 	}
 	if req.Timeout <= 0 {
 		req.Timeout = 30 * time.Second
@@ -90,12 +113,14 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if err != nil {
 		return ExecResult{}, toolerr.Newf("internal_error", "generate marker: %v", err)
 	}
-	script := buildExecScript(startCwd, mergedEnv, req.Command, token)
+	script := buildExecScript(startCwd, mergedEnv, commandScript, token)
 	remoteCmd := "sh -c " + shellQuote(script)
 	args := s.sshArgs("-S", s.controlPath, "-o", "BatchMode=yes", s.alias, remoteCmd)
 
 	cmd := exec.Command(s.sshBinary, args...)
-	if req.Stdin != nil {
+	if sudoStdin != nil {
+		cmd.Stdin = bytes.NewReader(sudoStdin)
+	} else if req.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(req.Stdin)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -137,7 +162,7 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 		StderrTruncated: false,
 		TimedOut:        timedOut,
 		DurationMS:      time.Since(start).Milliseconds(),
-		SudoMode:        "none",
+		SudoMode:        sudoMode,
 	}
 
 	stdoutHead := stdoutCol.HeadBytes()
@@ -173,6 +198,15 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if canceled {
 		return ExecResult{}, ctx.Err()
 	}
+	if req.HandleSudo && !timedOut {
+		lower := strings.ToLower(res.Stderr)
+		if strings.Contains(lower, "sorry, try again") || strings.Contains(lower, "incorrect password") || strings.Contains(lower, "authentication failure") {
+			return ExecResult{}, toolerr.WithDetails("sudo_auth_failed", "sudo password was rejected", map[string]any{"stderr": res.Stderr})
+		}
+		if strings.Contains(lower, "must have a tty") || strings.Contains(lower, "a terminal is required") || strings.Contains(lower, "no tty present") {
+			return ExecResult{}, toolerr.WithDetails("sudo_requires_tty", "sudo requires a terminal", map[string]any{"stderr": res.Stderr})
+		}
+	}
 	if timedOut {
 		res.ExitCode = nil
 	} else {
@@ -194,6 +228,22 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	}
 	s.touch()
 	return res, nil
+}
+
+func (s *Session) isRootSession() bool {
+	return s.user == "root" || (s.isRoot != nil && *s.isRoot)
+}
+
+func (s *Session) sudoCachedLocked(ctx context.Context) (bool, error) {
+	var errBuf bytes.Buffer
+	code, timedOut, err := s.runRemoteLocked(ctx, "sudo -n true", nil, io.Discard, &errBuf, 10*time.Second)
+	if err != nil {
+		return false, err
+	}
+	if timedOut {
+		return false, toolerr.New("exec_failed", "sudo cache probe timed out")
+	}
+	return code != nil && *code == 0, nil
 }
 
 func killProcessGroup(cmd *exec.Cmd) {
