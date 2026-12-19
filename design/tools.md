@@ -441,6 +441,7 @@ sudo_credentials_unavailable      handle_sudo requested but no password stored
 sudo_auth_failed                  sudo password rejected
 sudo_requires_tty                 sudo policy demands a terminal
 unsupported_argument_combination  e.g. handle_sudo with non-empty stdin
+invalid_argument                  malformed argument or environment name
 path_invalid                      empty or unsafe remote/local path
 no_files_matched                  wildcard pattern matched no source files
 destination_not_directory         multi-file or directory source needs dir dest
