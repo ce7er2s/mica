@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -17,8 +18,6 @@ import (
 
 	"github.com/ce7er2s/mica/internal/toolerr"
 )
-
-const commandWaitDelay = 250 * time.Millisecond
 
 type ExecRequest struct {
 	Command        string
@@ -120,22 +119,22 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	args := s.sshArgs("-S", s.controlPath, "-o", "BatchMode=yes", s.alias, remoteCmd)
 
 	cmd := exec.Command(s.sshBinary, args...)
-	if sudoStdin != nil {
-		cmd.Stdin = bytes.NewReader(sudoStdin)
-	} else if req.Stdin != nil {
-		cmd.Stdin = bytes.NewReader(req.Stdin)
-	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = commandWaitDelay
+
+	var stdin io.Reader
+	if sudoStdin != nil {
+		stdin = bytes.NewReader(sudoStdin)
+	} else if req.Stdin != nil {
+		stdin = bytes.NewReader(req.Stdin)
+	}
 
 	headLimit := maxOut + (1 << 20)
 	stdoutCol := newOutputCollector(headLimit, 1<<20)
 	stderrCol := newOutputCollector(maxOut, 0)
-	cmd.Stdout = stdoutCol
-	cmd.Stderr = stderrCol
 
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	pipes, err := startPipedCommand(cmd, stdin, stdoutCol, stderrCol)
+	if err != nil {
 		return ExecResult{}, toolerr.WithDetails("exec_failed", "failed to start ssh", map[string]any{"error": err.Error()})
 	}
 
@@ -153,11 +152,20 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	case <-timer.C:
 		timedOut = true
 		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
 		waitErr = <-waitCh
 	case <-ctx.Done():
 		canceled = true
 		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
 		waitErr = <-waitCh
+	}
+	pipes.closeStdin()
+	pipes.waitReaders()
+	if err := pipes.writeError(); err != nil {
+		return ExecResult{}, toolerr.WithDetails("exec_failed", "collect ssh output failed", map[string]any{"error": err.Error()})
 	}
 
 	res := ExecResult{
@@ -255,6 +263,138 @@ func killProcessGroup(cmd *exec.Cmd) {
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
+}
+
+// pipedCommand owns the stdio pipes of a local subprocess explicitly so that
+// cancellation is bounded by local process exit instead of waiting for remote
+// pipe EOF (for example while a multiplexed ssh master still holds write ends).
+type pipedCommand struct {
+	stdinW    *os.File
+	stdoutR   *os.File
+	stderrR   *os.File
+	readers   sync.WaitGroup
+	stdoutErr error
+	stderrErr error
+}
+
+func startPipedCommand(cmd *exec.Cmd, stdin io.Reader, stdout, stderr io.Writer) (*pipedCommand, error) {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	p := &pipedCommand{}
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	p.stdoutR = stdoutR
+	cmd.Stdout = stdoutW
+
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, err
+	}
+	p.stderrR = stderrR
+	cmd.Stderr = stderrW
+
+	var stdinParentR *os.File
+	if stdin != nil {
+		if f, ok := stdin.(*os.File); ok {
+			cmd.Stdin = f
+		} else {
+			stdinR, stdinW, err := os.Pipe()
+			if err != nil {
+				_ = stdoutR.Close()
+				_ = stdoutW.Close()
+				_ = stderrR.Close()
+				_ = stderrW.Close()
+				return nil, err
+			}
+			p.stdinW = stdinW
+			cmd.Stdin = stdinR
+			stdinParentR = stdinR
+		}
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		if p.stdinW != nil {
+			_ = p.stdinW.Close()
+		}
+		if stdinParentR != nil {
+			_ = stdinParentR.Close()
+		}
+		return nil, err
+	}
+
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if stdinParentR != nil {
+		_ = stdinParentR.Close()
+	}
+	if p.stdinW != nil {
+		go func() {
+			_, _ = io.Copy(p.stdinW, stdin)
+			_ = p.stdinW.Close()
+		}()
+	}
+
+	p.readers.Add(2)
+	go p.readPipe(stdoutR, stdout, &p.stdoutErr)
+	go p.readPipe(stderrR, stderr, &p.stderrErr)
+	return p, nil
+}
+
+func (p *pipedCommand) readPipe(r *os.File, w io.Writer, errp *error) {
+	defer p.readers.Done()
+	defer r.Close()
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				*errp = werr
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+func (p *pipedCommand) closeReaders() {
+	if p.stdoutR != nil {
+		_ = p.stdoutR.Close()
+	}
+	if p.stderrR != nil {
+		_ = p.stderrR.Close()
+	}
+}
+
+func (p *pipedCommand) closeStdin() {
+	if p.stdinW != nil {
+		_ = p.stdinW.Close()
+	}
+}
+
+func (p *pipedCommand) waitReaders() {
+	p.readers.Wait()
+}
+
+func (p *pipedCommand) writeError() error {
+	if p.stdoutErr != nil {
+		return p.stdoutErr
+	}
+	return p.stderrErr
 }
 
 func cloneEnv(in map[string]string) map[string]string {

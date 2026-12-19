@@ -572,6 +572,8 @@ class Smoke:
         assert_eq(res["stderr"], "err\n", "non-zero stderr")
         assert_eq(res["timed_out"], False, "non-zero timed_out")
 
+        # Timeout must return after killing the local ssh process, not after
+        # the remote command or the ControlMaster-held pipe ends close.
         start = time.time()
         res = self.exec(sid, "sleep 4", timeout_sec=1)
         elapsed = time.time() - start
@@ -579,7 +581,9 @@ class Smoke:
         assert_eq(res["exit_code"], None, "timeout exit code")
         assert_eq(res["state_persisted"], False, "timeout state_persisted")
         assert elapsed >= 0.9, f"timeout returned too early: {elapsed:.2f}s"
-        assert elapsed < 2.5, f"timeout wall clock not bounded: {elapsed:.2f}s"
+        assert (
+            elapsed < 2.5
+        ), f"timeout wall clock not bounded by local process exit: {elapsed:.2f}s"
         res = self.exec_ok(sid, "echo alive")
         assert_eq(res["stdout"], "alive\n", "session alive after timeout")
 

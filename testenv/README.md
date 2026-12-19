@@ -266,11 +266,15 @@ application changes, not testenv-only changes.
    Cause: the local per-exec `ssh` client was killed, but the ControlMaster kept
    the inherited stdout/stderr pipe file descriptors open until the remote
    channel/process exited, so Go's `cmd.Wait()` blocked on pipe EOF. The fix
-   sets `cmd.WaitDelay`, closing the local pipes after the client exits so the
-   call returns near the requested timeout. The smoke check now asserts the
-   wall-clock bound with `sleep 4` and `timeout_sec=1`. The remote process is
-   still killed only on a best-effort basis; explicit remote cancellation (for
-   example a remote `timeout` wrapper) remains future work.
+   makes exec, remote stream commands and `sftp` own explicit stdin/stdout/stderr
+   pipes with reader goroutines. On timeout or cancellation the local process
+   group is killed and the parent read ends are closed to unblock the readers,
+   then the call waits only for the local process to exit instead of remote pipe
+   EOF. The smoke check asserts the wall-clock bound with `sleep 4` and
+   `timeout_sec=1`; unit tests exercise the same behavior deterministically with
+   an orphan process holding the pipes open. The remote process is still killed
+   only on a best-effort basis; explicit remote cancellation (for example a
+   remote `timeout` wrapper) remains future work.
 5. **Known gaps confirmed (unchanged):**
    - Multi-source directory archives are not implemented:
      `ssh_upload local_path=".../multi/*"` where one match is a directory

@@ -100,9 +100,16 @@ exit code are returned together.
 `stdin` may be text or base64 bytes fed to the channel. It is not supported
 together with `handle_sudo` in the MVP and returns an explicit error.
 
-On `timeout_sec` expiry the local ssh process group is killed, the channel is
-closed, and the call returns partial output with `timed_out: true` and
-`exit_code: null`. The session transport stays alive and healthy.
+On `timeout_sec` expiry, or when the request context is canceled, the local
+ssh process group is killed. Subprocess stdio is owned by the server through
+explicit pipes and reader goroutines rather than relying on `os/exec`'s
+internal copy goroutines; the parent read ends are closed to unblock the
+readers, and the call waits only for the local process to exit, not for remote
+pipe EOF (a multiplexed ControlMaster can hold inherited pipe descriptors open
+until the remote channel ends). On timeout the call returns partial output with
+`timed_out: true` and `exit_code: null`; on cancellation it returns the context
+error. The session transport stays alive and healthy. Remote stream commands
+and `sftp` use the same explicit-pipe cancellation path.
 
 Output is limited per stream, one mebibyte each by default. Excess output is
 dropped and flagged with `stdout_truncated` or `stderr_truncated`.

@@ -941,21 +941,56 @@ func (s *Session) sftpDownloadInlineLocked(ctx context.Context, src string, limi
 }
 
 func (s *Session) runSFTPLocked(ctx context.Context, batch string) error {
-	timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return toolerr.WithDetails("transfer_failed", "sftp failed", map[string]any{"error": err.Error(), "stderr": ""})
+	}
 	args := []string{}
 	if s.explicitConfig && s.sshConfigPath != "" {
 		args = append(args, "-F", s.sshConfigPath)
 	}
 	args = append(args, "-b", "-", "-o", "BatchMode=yes", "-o", "ControlPath="+s.controlPath, s.alias)
-	cmd := exec.CommandContext(timeoutCtx, "sftp", args...)
-	cmd.WaitDelay = commandWaitDelay
-	cmd.Stdin = strings.NewReader(batch)
+	cmd := exec.Command("sftp", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return toolerr.WithDetails("transfer_failed", "sftp failed", map[string]any{"error": err.Error(), "stderr": strings.TrimSpace(errBuf.String())})
+	pipes, err := startPipedCommand(cmd, strings.NewReader(batch), &out, &errBuf)
+	if err != nil {
+		return toolerr.WithDetails("transfer_failed", "sftp failed", map[string]any{"error": err.Error(), "stderr": ""})
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	timer := time.NewTimer(5 * time.Minute)
+	defer timer.Stop()
+	var waitErr error
+	timedOut := false
+	canceled := false
+	select {
+	case waitErr = <-waitCh:
+	case <-timer.C:
+		timedOut = true
+		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
+		waitErr = <-waitCh
+	case <-ctx.Done():
+		canceled = true
+		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
+		waitErr = <-waitCh
+	}
+	pipes.closeStdin()
+	pipes.waitReaders()
+	if err := pipes.writeError(); err != nil && waitErr == nil {
+		waitErr = err
+	}
+	if waitErr == nil && canceled {
+		waitErr = ctx.Err()
+	}
+	if waitErr == nil && timedOut {
+		waitErr = context.DeadlineExceeded
+	}
+	if waitErr != nil {
+		return toolerr.WithDetails("transfer_failed", "sftp failed", map[string]any{"error": waitErr.Error(), "stderr": strings.TrimSpace(errBuf.String())})
 	}
 	return nil
 }
@@ -977,14 +1012,9 @@ func (s *Session) runRemoteLocked(ctx context.Context, script string, stdin io.R
 	remoteCmd := "sh -c " + shellQuote(script)
 	args := s.sshArgs("-S", s.controlPath, "-o", "BatchMode=yes", s.alias, remoteCmd)
 	cmd := exec.Command(s.sshBinary, args...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = commandWaitDelay
-	if err := cmd.Start(); err != nil {
+	pipes, err := startPipedCommand(cmd, stdin, stdout, stderr)
+	if err != nil {
 		return nil, false, toolerr.WithDetails("exec_failed", "failed to start ssh", map[string]any{"error": err.Error()})
 	}
 	waitCh := make(chan error, 1)
@@ -1002,13 +1032,19 @@ func (s *Session) runRemoteLocked(ctx context.Context, script string, stdin io.R
 	case <-timer.C:
 		timedOut = true
 		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
 		waitErr = <-waitCh
 	case <-ctx.Done():
 		canceled = true
 		killProcessGroup(cmd)
+		pipes.closeReaders()
+		pipes.closeStdin()
 		waitErr = <-waitCh
 	}
-	if errors.Is(waitErr, errInlineTooLarge) {
+	pipes.closeStdin()
+	pipes.waitReaders()
+	if errors.Is(pipes.writeError(), errInlineTooLarge) {
 		return nil, timedOut, errInlineTooLarge
 	}
 	if canceled {
@@ -1016,6 +1052,9 @@ func (s *Session) runRemoteLocked(ctx context.Context, script string, stdin io.R
 	}
 	if timedOut {
 		return nil, true, nil
+	}
+	if err := pipes.writeError(); err != nil {
+		return nil, false, toolerr.WithDetails("transfer_failed", "remote command output write failed", map[string]any{"error": err.Error()})
 	}
 	if waitErr != nil {
 		var ee *exec.ExitError
