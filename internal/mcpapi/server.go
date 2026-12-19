@@ -54,6 +54,14 @@ func New(catalog *targets.Catalog, manager *session.Manager) *mcp.Server {
 		Description: "Run a non-interactive command over a session exec channel. Preserves cwd and exported environment across calls.",
 	}, api.exec)
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_upload",
+		Description: "Upload a file to a session target. Chooses SFTP or shell stream automatically.",
+	}, api.upload)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_download",
+		Description: "Download a file from a session target. Chooses SFTP or shell stream automatically.",
+	}, api.download)
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ssh_shell_open",
 		Description: "Open an interactive PTY shell channel under a session and return a separate shell_id.",
 	}, api.shellOpen)
@@ -266,6 +274,62 @@ func (a *API) exec(ctx context.Context, _ *mcp.CallToolRequest, in SshExecInput)
 		Timeout:        timeout,
 		HandleSudo:     handleSudo,
 		MaxOutputBytes: maxOutput,
+	})
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(res)
+}
+
+type SshUploadInput struct {
+	SessionID     string  `json:"session_id" jsonschema:"opaque session UUID"`
+	RemotePath    string  `json:"remote_path" jsonschema:"remote destination path"`
+	LocalPath     *string `json:"local_path,omitempty" jsonschema:"local source file path"`
+	Content       *string `json:"content,omitempty" jsonschema:"inline UTF-8 content"`
+	ContentBase64 *string `json:"content_base64,omitempty" jsonschema:"inline base64 content"`
+	Mode          *string `json:"mode,omitempty" jsonschema:"optional octal mode, e.g. 0644"`
+	Transfer      *string `json:"transfer,omitempty" jsonschema:"auto, sftp or stream"`
+	Compression   *string `json:"compression,omitempty" jsonschema:"auto, none, gzip or zstd"`
+}
+
+func (a *API) upload(ctx context.Context, _ *mcp.CallToolRequest, in SshUploadInput) (*mcp.CallToolResult, any, error) {
+	s, err := a.manager.Get(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	res, err := s.Upload(ctx, session.UploadRequest{
+		RemotePath:    in.RemotePath,
+		LocalPath:     in.LocalPath,
+		Content:       in.Content,
+		ContentBase64: in.ContentBase64,
+		Mode:          in.Mode,
+		Transfer:      in.Transfer,
+		Compression:   in.Compression,
+	})
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(res)
+}
+
+type SshDownloadInput struct {
+	SessionID   string  `json:"session_id" jsonschema:"opaque session UUID"`
+	RemotePath  string  `json:"remote_path" jsonschema:"remote source path"`
+	LocalPath   *string `json:"local_path,omitempty" jsonschema:"local destination path"`
+	Transfer    *string `json:"transfer,omitempty" jsonschema:"auto, sftp or stream"`
+	Compression *string `json:"compression,omitempty" jsonschema:"auto, none, gzip or zstd"`
+}
+
+func (a *API) download(ctx context.Context, _ *mcp.CallToolRequest, in SshDownloadInput) (*mcp.CallToolResult, any, error) {
+	s, err := a.manager.Get(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	res, err := s.Download(ctx, session.DownloadRequest{
+		RemotePath:  in.RemotePath,
+		LocalPath:   in.LocalPath,
+		Transfer:    in.Transfer,
+		Compression: in.Compression,
 	})
 	if err != nil {
 		return errorResult(err)
