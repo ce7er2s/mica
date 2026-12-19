@@ -57,6 +57,9 @@ type Session struct {
 	isRoot         *bool
 	capabilities   Capabilities
 	maxOutputBytes int
+
+	shellMu sync.Mutex
+	shells  map[string]*Shell
 }
 
 func (s *Session) ID() string               { return s.id }
@@ -116,7 +119,7 @@ func (s *Session) Summary() SessionSummary {
 		Cwd:            s.Cwd(),
 		CreatedAt:      s.createdAt,
 		LastActivityAt: s.LastActivityAt(),
-		ShellCount:     0,
+		ShellCount:     len(s.ShellInfos()),
 	}
 }
 
@@ -140,6 +143,7 @@ func (s *Session) Close() int {
 	if !s.closed.CompareAndSwap(false, true) {
 		return 0
 	}
+	closedShells := s.closeShells()
 	if !s.exited.Load() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		args := s.sshArgs("-S", s.controlPath, "-O", "exit", s.alias)
@@ -154,5 +158,5 @@ func (s *Session) Close() int {
 		}
 	}
 	_ = os.Remove(s.controlPath)
-	return 0
+	return closedShells
 }

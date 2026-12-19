@@ -54,6 +54,26 @@ func New(catalog *targets.Catalog, manager *session.Manager) *mcp.Server {
 		Description: "Run a non-interactive command over a session exec channel. Preserves cwd and exported environment across calls.",
 	}, api.exec)
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_shell_open",
+		Description: "Open an interactive PTY shell channel under a session and return a separate shell_id.",
+	}, api.shellOpen)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_shell_write",
+		Description: "Write raw input to an interactive shell channel.",
+	}, api.shellWrite)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_shell_read",
+		Description: "Read buffered terminal output from a shell channel.",
+	}, api.shellRead)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_shell_resize",
+		Description: "Resize the PTY of a shell channel.",
+	}, api.shellResize)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_shell_close",
+		Description: "Close a shell channel; the parent session stays alive.",
+	}, api.shellClose)
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ssh_list_sessions",
 		Description: "List active sessions for debugging.",
 	}, api.listSessions)
@@ -146,13 +166,6 @@ func (a *API) disconnect(_ context.Context, _ *mcp.CallToolRequest, in SessionID
 	return okResult(SshDisconnectOutput{Closed: true, ClosedShells: uint32(n)})
 }
 
-type ShellSummary struct {
-	ShellID string `json:"shell_id"`
-	Cols    uint32 `json:"cols"`
-	Rows    uint32 `json:"rows"`
-	Closed  bool   `json:"closed"`
-}
-
 type SshSessionInfoOutput struct {
 	SessionID           string               `json:"session_id"`
 	Alias               string               `json:"alias"`
@@ -166,7 +179,7 @@ type SshSessionInfoOutput struct {
 	IdleTTLSec          uint32               `json:"idle_ttl_sec"`
 	HostKeyVerification string               `json:"host_key_verification"`
 	Warnings            []string             `json:"warnings"`
-	Shells              []ShellSummary       `json:"shells"`
+	Shells              []session.ShellInfo  `json:"shells"`
 	Capabilities        session.Capabilities `json:"capabilities"`
 }
 
@@ -176,7 +189,10 @@ func (a *API) sessionInfo(_ context.Context, _ *mcp.CallToolRequest, in SessionI
 		return errorResult(err)
 	}
 	p := s.Profile()
-	shells := []ShellSummary{}
+	shells := s.ShellInfos()
+	if shells == nil {
+		shells = []session.ShellInfo{}
+	}
 	return okResult(SshSessionInfoOutput{
 		SessionID:           s.ID(),
 		Alias:               s.Alias(),
@@ -255,6 +271,140 @@ func (a *API) exec(ctx context.Context, _ *mcp.CallToolRequest, in SshExecInput)
 		return errorResult(err)
 	}
 	return okResult(res)
+}
+
+type SshShellOpenInput struct {
+	SessionID string  `json:"session_id" jsonschema:"opaque session UUID"`
+	Cols      *uint32 `json:"cols,omitempty" jsonschema:"terminal columns, default 80"`
+	Rows      *uint32 `json:"rows,omitempty" jsonschema:"terminal rows, default 24"`
+}
+
+type SshShellOpenOutput struct {
+	ShellID string `json:"shell_id"`
+	Cols    uint32 `json:"cols"`
+	Rows    uint32 `json:"rows"`
+}
+
+func (a *API) shellOpen(ctx context.Context, _ *mcp.CallToolRequest, in SshShellOpenInput) (*mcp.CallToolResult, any, error) {
+	s, err := a.manager.Get(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	var cols, rows uint32
+	if in.Cols != nil {
+		cols = *in.Cols
+	}
+	if in.Rows != nil {
+		rows = *in.Rows
+	}
+	sh, err := s.OpenShell(ctx, cols, rows)
+	if err != nil {
+		return errorResult(err)
+	}
+	info := sh.Info()
+	return okResult(SshShellOpenOutput{ShellID: info.ShellID, Cols: info.Cols, Rows: info.Rows})
+}
+
+type SshShellWriteInput struct {
+	ShellID    string `json:"shell_id" jsonschema:"opaque shell UUID"`
+	Data       string `json:"data" jsonschema:"bytes to write to the shell PTY"`
+	HandleSudo *bool  `json:"handle_sudo,omitempty" jsonschema:"arm sudo prompt interception"`
+}
+
+type SshShellWriteOutput struct {
+	WrittenBytes uint32 `json:"written_bytes"`
+	SudoArmed    bool   `json:"sudo_armed"`
+}
+
+func (a *API) shellWrite(_ context.Context, _ *mcp.CallToolRequest, in SshShellWriteInput) (*mcp.CallToolResult, any, error) {
+	_, sh, err := a.manager.GetShell(in.ShellID)
+	if err != nil {
+		return errorResult(err)
+	}
+	handleSudo := in.HandleSudo != nil && *in.HandleSudo
+	n, armed, err := sh.Write(in.Data, handleSudo)
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(SshShellWriteOutput{WrittenBytes: n, SudoArmed: armed})
+}
+
+type SshShellReadInput struct {
+	ShellID   string  `json:"shell_id" jsonschema:"opaque shell UUID"`
+	TimeoutMS *uint32 `json:"timeout_ms,omitempty" jsonschema:"read wait in milliseconds, default 1000"`
+	MaxBytes  *uint32 `json:"max_bytes,omitempty" jsonschema:"maximum bytes to return, default 65536"`
+}
+
+type SshShellReadOutput struct {
+	Data       string               `json:"data"`
+	Closed     bool                 `json:"closed"`
+	Events     []session.ShellEvent `json:"events"`
+	ExitStatus *int32               `json:"exit_status,omitempty"`
+}
+
+func (a *API) shellRead(ctx context.Context, _ *mcp.CallToolRequest, in SshShellReadInput) (*mcp.CallToolResult, any, error) {
+	_, sh, err := a.manager.GetShell(in.ShellID)
+	if err != nil {
+		return errorResult(err)
+	}
+	timeout := time.Second
+	if in.TimeoutMS != nil {
+		timeout = time.Duration(*in.TimeoutMS) * time.Millisecond
+	}
+	maxBytes := 64 * 1024
+	if in.MaxBytes != nil && *in.MaxBytes > 0 {
+		maxBytes = int(*in.MaxBytes)
+	}
+	data, closed, events, status, err := sh.Read(ctx, timeout, maxBytes)
+	if err != nil {
+		return errorResult(err)
+	}
+	if events == nil {
+		events = []session.ShellEvent{}
+	}
+	return okResult(SshShellReadOutput{Data: data, Closed: closed, Events: events, ExitStatus: status})
+}
+
+type SshShellResizeInput struct {
+	ShellID string `json:"shell_id" jsonschema:"opaque shell UUID"`
+	Cols    uint32 `json:"cols" jsonschema:"terminal columns"`
+	Rows    uint32 `json:"rows" jsonschema:"terminal rows"`
+}
+
+type SshShellResizeOutput struct {
+	OK bool `json:"ok"`
+}
+
+func (a *API) shellResize(_ context.Context, _ *mcp.CallToolRequest, in SshShellResizeInput) (*mcp.CallToolResult, any, error) {
+	_, sh, err := a.manager.GetShell(in.ShellID)
+	if err != nil {
+		return errorResult(err)
+	}
+	if err := sh.Resize(in.Cols, in.Rows); err != nil {
+		return errorResult(err)
+	}
+	return okResult(SshShellResizeOutput{OK: true})
+}
+
+type SshShellCloseInput struct {
+	ShellID string `json:"shell_id" jsonschema:"opaque shell UUID"`
+	Force   *bool  `json:"force,omitempty" jsonschema:"force kill instead of polite close"`
+}
+
+type SshShellCloseOutput struct {
+	Closed bool `json:"closed"`
+}
+
+func (a *API) shellClose(_ context.Context, _ *mcp.CallToolRequest, in SshShellCloseInput) (*mcp.CallToolResult, any, error) {
+	_, sh, err := a.manager.GetShell(in.ShellID)
+	if err != nil {
+		return errorResult(err)
+	}
+	force := in.Force != nil && *in.Force
+	if err := sh.Close(force); err != nil {
+		return errorResult(err)
+	}
+	return okResult(SshShellCloseOutput{Closed: true})
 }
 
 type SshListSessionsInput struct{}
