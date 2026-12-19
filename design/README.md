@@ -1,4 +1,4 @@
-# cmd-remote-mcp — design notes
+# mica — design notes
 
 Status: design phase. The tool interfaces in `tools.md` are still on paper;
 they will be translated to proto / JSON Schema after review.

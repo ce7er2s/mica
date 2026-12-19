@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package remote_mcp.v1;
 
-option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+option go_package = "github.com/ce7er2s/mica/gen/remote_mcp/v1;remotemcpv1";
 
 message SshShellOpenRequest {
   string session_id = 1;

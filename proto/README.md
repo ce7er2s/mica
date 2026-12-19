@@ -25,7 +25,7 @@ their own versioned folders, for example `proto/remote_mcp/auth/v1/...` with
 `package remote_mcp.auth.v1;`. Imports use paths relative to `proto/`, such as
 `import "remote_mcp/v1/common.proto";`.
 
-`go_package` currently points at `cmd-remote-mcp/gen/remote_mcp/v1`; adjust it
+`go_package` currently points at `github.com/ce7er2s/mica/gen/remote_mcp/v1`; adjust it
 when the Go module path is finalized. `buf.gen.yaml` is a starting point for
 local `protoc-gen-go` generation; it writes to `../gen` with source-relative
 paths.
