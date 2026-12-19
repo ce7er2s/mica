@@ -119,11 +119,8 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 			if err != nil {
 				return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
 			}
-			if info.IsDir() {
-				return UploadResult{}, toolerr.New("unsupported_argument_combination", "directory upload is not implemented yet")
-			}
-			if !info.Mode().IsRegular() {
-				return UploadResult{}, toolerr.New("path_invalid", "local_path must select regular files")
+			if !info.IsDir() && !info.Mode().IsRegular() {
+				return UploadResult{}, toolerr.New("path_invalid", "local_path must select regular files or directories")
 			}
 		}
 		localPaths = expanded
@@ -182,6 +179,32 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 		if err != nil {
 			return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
 		}
+		if info.IsDir() {
+			target := destBase
+			switch {
+			case destIsDir:
+				if kind == 'n' {
+					if err := s.ensureRemoteDirLocked(ctx, destBase); err != nil {
+						return UploadResult{}, err
+					}
+				}
+				target = path.Join(destBase, path.Base(filepath.ToSlash(lp)))
+			case kind == 'f':
+				return UploadResult{}, toolerr.New("destination_not_directory", "cannot overwrite remote file with a directory")
+			}
+			comp, err := s.uploadDirArchiveLocked(ctx, lp, target, req.Compression)
+			if err != nil {
+				return UploadResult{}, err
+			}
+			s.touch()
+			return UploadResult{
+				RemotePath:   target,
+				Bytes:        dirSizeLocal(lp),
+				MatchedCount: 1,
+				Transfer:     "stream",
+				Archive:      &ArchiveInfo{Format: "tar", Compression: comp},
+			}, nil
+		}
 		dest := destBase
 		if destIsDir {
 			if kind == 'n' {
@@ -222,6 +245,9 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 		info, err := os.Stat(lp)
 		if err != nil {
 			return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
+		}
+		if info.IsDir() {
+			return UploadResult{}, toolerr.New("unsupported_argument_combination", "directory upload with multiple sources is not implemented yet")
 		}
 		dest := path.Join(destDir, path.Base(filepath.ToSlash(lp)))
 		u, err := s.uploadOneLocked(ctx, lp, nil, false, dest, mode, req.Transfer)
@@ -356,15 +382,15 @@ func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadRe
 		if kind == 'n' {
 			return DownloadResult{}, toolerr.Newf("transfer_failed", "remote path %q does not exist", src)
 		}
-		if kind == 'd' {
-			return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download is not implemented yet")
-		}
 		resolvedInput = src
-		entries = []remoteEntry{{kind: 'f', path: src}}
+		entries = []remoteEntry{{kind: kind, path: src}}
+	}
+	if len(entries) == 1 && entries[0].kind == 'd' {
+		return s.downloadDirectoryResultLocked(ctx, req, entries[0].path)
 	}
 	for _, e := range entries {
 		if e.kind == 'd' {
-			return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download is not implemented yet")
+			return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download with multiple sources is not implemented yet")
 		}
 	}
 
@@ -459,6 +485,43 @@ func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadRe
 		LocalPath:     &outLocal,
 		ContentBase64: nil,
 		Archive:       nil,
+	}, nil
+}
+
+func (s *Session) downloadDirectoryResultLocked(ctx context.Context, req DownloadRequest, src string) (DownloadResult, error) {
+	if req.LocalPath == nil || *req.LocalPath == "" {
+		return DownloadResult{}, toolerr.New("inline_content_too_large", "directory download requires local_path")
+	}
+	lp := *req.LocalPath
+	info, statErr := os.Stat(lp)
+	existingDir := statErr == nil && info.IsDir()
+	trailingSlash := strings.HasSuffix(lp, "/") || strings.HasSuffix(lp, string(os.PathSeparator))
+	if statErr == nil && !existingDir {
+		return DownloadResult{}, toolerr.New("destination_not_directory", "local_path is an existing non-directory")
+	}
+	target := lp
+	if existingDir || trailingSlash {
+		if err := os.MkdirAll(lp, 0o755); err != nil {
+			return DownloadResult{}, toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
+		}
+		target = filepath.Join(lp, path.Base(src))
+	} else if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return DownloadResult{}, toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
+	}
+	comp, err := s.downloadDirArchiveLocked(ctx, src, target, req.Compression)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	s.touch()
+	v := target
+	return DownloadResult{
+		RemotePath:    src,
+		Bytes:         dirSizeLocal(target),
+		MatchedCount:  1,
+		Transfer:      "stream",
+		LocalPath:     &v,
+		ContentBase64: nil,
+		Archive:       &ArchiveInfo{Format: "tar", Compression: comp},
 	}, nil
 }
 

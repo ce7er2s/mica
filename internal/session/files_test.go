@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -291,6 +292,128 @@ func TestDownloadRemoteGlob(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected inline_content_too_large")
 	} else if te, ok := toolerr.As(err); !ok || te.Code != "inline_content_too_large" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestDirectoryUploadDownloadAndCompression(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar not installed")
+	}
+	if _, err := exec.LookPath("gzip"); err != nil {
+		t.Skip("gzip not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	s := fakeSSHSession(t, "stream")
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "srcdir")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "root.txt"), []byte("root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "deep.txt"), []byte("deep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uploadTarget := filepath.Join(base, "uploaded-dir")
+	res, err := s.Upload(ctx, UploadRequest{
+		RemotePath:  uploadTarget,
+		LocalPath:   &srcDir,
+		Compression: strPtr("gzip"),
+		Transfer:    strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Archive == nil || res.Archive.Format != "tar" || res.Archive.Compression != "gzip" {
+		t.Fatalf("unexpected archive: %#v", res.Archive)
+	}
+	if res.RemotePath != uploadTarget || res.Bytes != 8 {
+		t.Fatalf("unexpected upload result: %#v", res)
+	}
+	got, err := os.ReadFile(filepath.Join(uploadTarget, "sub", "deep.txt"))
+	if err != nil || string(got) != "deep" {
+		t.Fatalf("unexpected extracted content: %q err=%v", got, err)
+	}
+
+	// Copy an existing directory into an existing destination directory.
+	remoteParent := filepath.Join(base, "existing-dest")
+	if err := os.MkdirAll(remoteParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err = s.Upload(ctx, UploadRequest{
+		RemotePath:  remoteParent,
+		LocalPath:   &srcDir,
+		Compression: strPtr("none"),
+		Transfer:    strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RemotePath != filepath.Join(remoteParent, "srcdir") {
+		t.Fatalf("unexpected copied dir path: %#v", res)
+	}
+
+	// Download directory under a new local name.
+	downloadTarget := filepath.Join(base, "downloaded")
+	resD, err := s.Download(ctx, DownloadRequest{
+		RemotePath:  uploadTarget,
+		LocalPath:   &downloadTarget,
+		Compression: strPtr("gzip"),
+		Transfer:    strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resD.Archive == nil || resD.Archive.Format != "tar" || resD.Archive.Compression != "gzip" {
+		t.Fatalf("unexpected download archive: %#v", resD.Archive)
+	}
+	if resD.LocalPath == nil || *resD.LocalPath != downloadTarget || resD.Bytes != 8 {
+		t.Fatalf("unexpected download result: %#v", resD)
+	}
+	got, err = os.ReadFile(filepath.Join(downloadTarget, "root.txt"))
+	if err != nil || string(got) != "root" {
+		t.Fatalf("unexpected downloaded content: %q err=%v", got, err)
+	}
+
+	// Directory download without local_path fails.
+	if _, err := s.Download(ctx, DownloadRequest{RemotePath: uploadTarget, Transfer: strPtr("stream")}); err == nil {
+		t.Fatal("expected local_path requirement error")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "inline_content_too_large" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Explicit unavailable compression returns a dedicated error.
+	s.toolsProbed = true
+	s.capabilities.Tar = true
+	s.capabilities.Gzip = true
+	s.capabilities.Zstd = false
+	_, err = s.Upload(ctx, UploadRequest{
+		RemotePath:  filepath.Join(base, "uncompressed"),
+		LocalPath:   &srcDir,
+		Compression: strPtr("zstd"),
+		Transfer:    strPtr("stream"),
+	})
+	if err == nil {
+		t.Fatal("expected compression_unavailable")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "compression_unavailable" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Missing tar returns tar_unavailable.
+	s.capabilities.Tar = false
+	_, err = s.Upload(ctx, UploadRequest{
+		RemotePath:  filepath.Join(base, "notar"),
+		LocalPath:   &srcDir,
+		Compression: strPtr("none"),
+		Transfer:    strPtr("stream"),
+	})
+	if err == nil {
+		t.Fatal("expected tar_unavailable")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "tar_unavailable" {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

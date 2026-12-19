@@ -57,6 +57,7 @@ type Session struct {
 	isRoot         *bool
 	capabilities   Capabilities
 	sftpProbed     bool
+	toolsProbed    bool
 	maxOutputBytes int
 
 	shellMu sync.Mutex
