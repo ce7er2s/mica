@@ -573,12 +573,13 @@ class Smoke:
         assert_eq(res["timed_out"], False, "non-zero timed_out")
 
         start = time.time()
-        res = self.exec(sid, "sleep 2", timeout_sec=1)
+        res = self.exec(sid, "sleep 4", timeout_sec=1)
         elapsed = time.time() - start
         assert_eq(res["timed_out"], True, "timeout flag")
         assert_eq(res["exit_code"], None, "timeout exit code")
         assert_eq(res["state_persisted"], False, "timeout state_persisted")
         assert elapsed >= 0.9, f"timeout returned too early: {elapsed:.2f}s"
+        assert elapsed < 2.5, f"timeout wall clock not bounded: {elapsed:.2f}s"
         res = self.exec_ok(sid, "echo alive")
         assert_eq(res["stdout"], "alive\n", "session alive after timeout")
 

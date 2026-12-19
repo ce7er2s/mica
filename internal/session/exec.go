@@ -18,6 +18,8 @@ import (
 	"github.com/ce7er2s/mica/internal/toolerr"
 )
 
+const commandWaitDelay = 250 * time.Millisecond
+
 type ExecRequest struct {
 	Command        string
 	Cwd            *string
@@ -124,6 +126,7 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 		cmd.Stdin = bytes.NewReader(req.Stdin)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = commandWaitDelay
 
 	headLimit := maxOut + (1 << 20)
 	stdoutCol := newOutputCollector(headLimit, 1<<20)

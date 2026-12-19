@@ -254,22 +254,23 @@ application changes, not testenv-only changes.
    into a nil slice (`append([]string(nil), empty...)`), so `ssh_connect` and
    `ssh_session_info` returned `"warnings": null` instead of `[]` for strict
    targets. Fix applied: allocate/copy preserving non-nil empty slices.
-4. **Open — `ssh_exec` timeout does not bound wall-clock time under ControlMaster.**
-   `ssh_exec` with `timeout_sec=1` sets `timed_out=true` and returns
-   `exit_code=null`, but with a real multiplexed master it returns only when the
-   remote command finishes. Reproduction:
+4. **Fixed — `ssh_exec` timeout did not bound wall-clock time under ControlMaster.**
+   `ssh_exec` with `timeout_sec=1` set `timed_out=true` and returned
+   `exit_code=null`, but with a real multiplexed master it returned only when
+   the remote command finished. Reproduction:
    ```sh
    # with a session open:
-   ssh_exec command="sleep 5" timeout_sec=1
-   # observed: ~5.0s wall clock, duration_ms ~5031, timed_out=true
+   ssh_exec command="sleep 4" timeout_sec=1
+   # observed before fix: ~4.0s wall clock, duration_ms ~4000, timed_out=true
    ```
-   Cause: the local per-exec `ssh` client is killed, but the ControlMaster keeps
+   Cause: the local per-exec `ssh` client was killed, but the ControlMaster kept
    the inherited stdout/stderr pipe file descriptors open until the remote
-   channel/process exits, so Go's `cmd.Wait()` blocks on pipe EOF. The smoke
-   check verifies timeout semantics/session survival with `sleep 2` and does not
-   assert wall-clock upper bound. A proper fix needs the exec runner to stop
-   waiting on pipe EOF after killing the local ssh (or explicitly cancel the
-   remote channel via the control socket).
+   channel/process exited, so Go's `cmd.Wait()` blocked on pipe EOF. The fix
+   sets `cmd.WaitDelay`, closing the local pipes after the client exits so the
+   call returns near the requested timeout. The smoke check now asserts the
+   wall-clock bound with `sleep 4` and `timeout_sec=1`. The remote process is
+   still killed only on a best-effort basis; explicit remote cancellation (for
+   example a remote `timeout` wrapper) remains future work.
 5. **Known gaps confirmed (unchanged):**
    - Multi-source directory archives are not implemented:
      `ssh_upload local_path=".../multi/*"` where one match is a directory

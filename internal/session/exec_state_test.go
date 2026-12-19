@@ -2,9 +2,14 @@ package session
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ce7er2s/mica/internal/targets"
 )
 
 func TestExecPersistsCwdAndEnv(t *testing.T) {
@@ -77,5 +82,41 @@ func TestExecTimeoutAndNoTrailer(t *testing.T) {
 	}
 	if res.ExitCode == nil || *res.ExitCode != 7 || res.StatePersisted {
 		t.Fatalf("unexpected exit result: %#v", res)
+	}
+}
+
+func TestExecTimeoutBoundedByWaitDelay(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid not installed")
+	}
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "fake-ssh")
+	script := "#!/bin/sh\nsetsid sh -c 'sleep 2' &\nsleep 10\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{
+		id:             "sess",
+		alias:          "fake",
+		user:           "user",
+		sshBinary:      fake,
+		controlPath:    filepath.Join(dir, "control.sock"),
+		env:            map[string]string{},
+		maxOutputBytes: 1 << 20,
+		shells:         map[string]*Shell{},
+		profile:        targets.Profile{TransferMode: "stream"},
+	}
+	s.lastActivity.Store(time.Now().UnixNano())
+	start := time.Now()
+	res, err := s.Exec(context.Background(), ExecRequest{Command: "ignored", Timeout: 100 * time.Millisecond})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.TimedOut {
+		t.Fatalf("expected timeout: %#v", res)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("timeout returned too late: %v", elapsed)
 	}
 }

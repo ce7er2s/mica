@@ -949,6 +949,7 @@ func (s *Session) runSFTPLocked(ctx context.Context, batch string) error {
 	}
 	args = append(args, "-b", "-", "-o", "BatchMode=yes", "-o", "ControlPath="+s.controlPath, s.alias)
 	cmd := exec.CommandContext(timeoutCtx, "sftp", args...)
+	cmd.WaitDelay = commandWaitDelay
 	cmd.Stdin = strings.NewReader(batch)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
@@ -982,6 +983,7 @@ func (s *Session) runRemoteLocked(ctx context.Context, script string, stdin io.R
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = commandWaitDelay
 	if err := cmd.Start(); err != nil {
 		return nil, false, toolerr.WithDetails("exec_failed", "failed to start ssh", map[string]any{"error": err.Error()})
 	}
