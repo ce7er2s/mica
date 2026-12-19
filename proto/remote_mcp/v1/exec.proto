@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+message SshExecRequest {
+  string session_id = 1;
+  string command = 2;
+
+  // Optional per-call starting directory; final directory is persisted.
+  optional string cwd = 3;
+
+  // Persistent session environment merge for this command.
+  map<string, string> env = 4;
+
+  oneof stdin_data {
+    string stdin = 5;
+    string stdin_base64 = 6;
+  }
+
+  // Default 30 seconds when omitted.
+  optional uint32 timeout_sec = 7;
+
+  // Default false. Rejected with non-empty stdin in the MVP.
+  optional bool handle_sudo = 8;
+
+  // Per-stream limit, default 1 MiB when omitted.
+  optional uint64 max_output_bytes = 9;
+}
+
+message SshExecResponse {
+  // Null when killed or timed out.
+  optional int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  bool stdout_truncated = 4;
+  bool stderr_truncated = 5;
+
+  // Null until known.
+  optional string cwd = 6;
+
+  // False when cwd/env capture trailer was missing.
+  bool state_persisted = 7;
+  bool timed_out = 8;
+  uint64 duration_ms = 9;
+
+  // none | cached | password
+  string sudo_mode = 10;
+}

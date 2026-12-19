@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+// Target profile shown by ssh_list_targets.
+message TargetProfile {
+  string alias = 1;
+  optional string description = 2;
+  repeated string tags = 3;
+  string hostname = 4;
+  string user = 5;
+  uint32 port = 6;
+  optional string proxy_via = 7;
+
+  // enabled | accept-new | disabled | unknown
+  string host_key_verification = 8;
+
+  // auto | sftp | stream
+  string transfer_mode = 9;
+  repeated string warnings = 10;
+}
+
+message SshListTargetsRequest {
+  optional string tag = 1;
+}
+
+message SshListTargetsResponse {
+  repeated TargetProfile targets = 1;
+}

@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+import "google/protobuf/timestamp.proto";
+
+message SshConnectRequest {
+  string alias = 1;
+
+  // ssh_config | vault | static
+  optional string preferred_auth = 2;
+}
+
+message SshConnectResponse {
+  string session_id = 1;
+  string alias = 2;
+  string user = 3;
+
+  // ssh_config | vault | static
+  string auth_source = 4;
+
+  // enabled | accept-new | disabled | unknown
+  string host_key_verification = 5;
+  repeated string warnings = 6;
+}
+
+message SshDisconnectRequest {
+  string session_id = 1;
+}
+
+message SshDisconnectResponse {
+  bool closed = 1;
+  uint32 closed_shells = 2;
+}
+
+message ShellSummary {
+  string shell_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  bool closed = 4;
+}
+
+message SessionCapabilities {
+  bool sftp = 1;
+  bool tar = 2;
+  bool gzip = 3;
+  bool zstd = 4;
+}
+
+message SshSessionInfoRequest {
+  string session_id = 1;
+}
+
+message SshSessionInfoResponse {
+  string session_id = 1;
+  string alias = 2;
+  string user = 3;
+
+  // ssh_config | vault | static
+  string auth_source = 4;
+
+  // Null until detected.
+  optional bool is_root = 5;
+
+  // Null until the first exec resolves it.
+  optional string cwd = 6;
+  bool alive = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp last_activity_at = 9;
+  uint32 idle_ttl_sec = 10;
+
+  // enabled | accept-new | disabled | unknown
+  string host_key_verification = 11;
+  repeated string warnings = 12;
+  repeated ShellSummary shells = 13;
+  SessionCapabilities capabilities = 14;
+}
+
+// Optional later tool; included so the interface is visible in proto.
+message SshListSessionsRequest {}
+
+message SessionSummary {
+  string session_id = 1;
+  string alias = 2;
+  string user = 3;
+  optional string cwd = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp last_activity_at = 6;
+  uint32 shell_count = 7;
+}
+
+message SshListSessionsResponse {
+  repeated SessionSummary sessions = 1;
+}

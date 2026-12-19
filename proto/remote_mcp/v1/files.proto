@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+message SshUploadRequest {
+  string session_id = 1;
+  string remote_path = 2;
+
+  oneof source {
+    // Path or shell-style wildcard pattern.
+    string local_path = 3;
+    string content = 4;
+    string content_base64 = 5;
+  }
+
+  // Optional octal mode string, e.g. "0644".
+  optional string mode = 6;
+
+  // auto | sftp | stream
+  optional string transfer = 7;
+
+  // auto | none | gzip | zstd; applies to tar archives.
+  optional string compression = 8;
+}
+
+message ArchiveInfo {
+  string format = 1;
+  string compression = 2;
+}
+
+message SshUploadResponse {
+  string remote_path = 1;
+  uint64 bytes = 2;
+  uint32 matched_count = 3;
+
+  // sftp | stream
+  string transfer = 4;
+
+  // Null for single-file transfers.
+  optional ArchiveInfo archive = 5;
+}
+
+message SshDownloadRequest {
+  string session_id = 1;
+
+  // Path, shell-style wildcard pattern, or directory path.
+  string remote_path = 2;
+
+  // Local destination; required for directories or multiple matches.
+  optional string local_path = 3;
+
+  // auto | sftp | stream
+  optional string transfer = 4;
+
+  // auto | none | gzip | zstd; applies to tar archives.
+  optional string compression = 5;
+}
+
+message SshDownloadResponse {
+  string remote_path = 1;
+  uint64 bytes = 2;
+  uint32 matched_count = 3;
+
+  // sftp | stream
+  string transfer = 4;
+  optional string local_path = 5;
+  optional string content_base64 = 6;
+
+  // Null for single-file transfers.
+  optional ArchiveInfo archive = 7;
+}

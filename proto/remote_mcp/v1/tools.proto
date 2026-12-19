@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+import "remote_mcp/v1/targets.proto";
+import "remote_mcp/v1/sessions.proto";
+import "remote_mcp/v1/exec.proto";
+import "remote_mcp/v1/shell.proto";
+import "remote_mcp/v1/files.proto";
+
+// IDL for tool methods. The wire transport is MCP JSON-RPC over stdio, where
+// each tool is invoked via tools/call with the snake_case name shown in the
+// comments; this service is not a gRPC transport requirement.
+service RemoteMcpTools {
+  // ssh_list_targets
+  rpc SshListTargets(SshListTargetsRequest) returns (SshListTargetsResponse);
+
+  // ssh_connect
+  rpc SshConnect(SshConnectRequest) returns (SshConnectResponse);
+
+  // ssh_disconnect
+  rpc SshDisconnect(SshDisconnectRequest) returns (SshDisconnectResponse);
+
+  // ssh_session_info
+  rpc SshSessionInfo(SshSessionInfoRequest) returns (SshSessionInfoResponse);
+
+  // ssh_exec
+  rpc SshExec(SshExecRequest) returns (SshExecResponse);
+
+  // ssh_shell_open
+  rpc SshShellOpen(SshShellOpenRequest) returns (SshShellOpenResponse);
+
+  // ssh_shell_write
+  rpc SshShellWrite(SshShellWriteRequest) returns (SshShellWriteResponse);
+
+  // ssh_shell_read
+  rpc SshShellRead(SshShellReadRequest) returns (SshShellReadResponse);
+
+  // ssh_shell_resize
+  rpc SshShellResize(SshShellResizeRequest) returns (SshShellResizeResponse);
+
+  // ssh_shell_close
+  rpc SshShellClose(SshShellCloseRequest) returns (SshShellCloseResponse);
+
+  // ssh_upload
+  rpc SshUpload(SshUploadRequest) returns (SshUploadResponse);
+
+  // ssh_download
+  rpc SshDownload(SshDownloadRequest) returns (SshDownloadResponse);
+
+  // Optional later tool: ssh_list_sessions
+  rpc SshListSessions(SshListSessionsRequest) returns (SshListSessionsResponse);
+}

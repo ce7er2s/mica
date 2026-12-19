@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+message SshShellOpenRequest {
+  string session_id = 1;
+  optional uint32 cols = 2;
+  optional uint32 rows = 3;
+}
+
+message SshShellOpenResponse {
+  string shell_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message SshShellWriteRequest {
+  string shell_id = 1;
+  string data = 2;
+
+  // Arms one-shot sudo prompt interception.
+  bool handle_sudo = 3;
+}
+
+message SshShellWriteResponse {
+  uint32 written_bytes = 1;
+  bool sudo_armed = 2;
+}
+
+message ShellEvent {
+  // sudo_password_injected | sudo_auth_failed | sudo_credentials_unavailable
+  string type = 1;
+  optional string message = 2;
+}
+
+message SshShellReadRequest {
+  string shell_id = 1;
+  optional uint32 timeout_ms = 2;
+  optional uint32 max_bytes = 3;
+}
+
+message SshShellReadResponse {
+  string data = 1;
+  bool closed = 2;
+  repeated ShellEvent events = 3;
+  optional int32 exit_status = 4;
+}
+
+message SshShellResizeRequest {
+  string shell_id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+
+message SshShellResizeResponse {
+  bool ok = 1;
+}
+
+message SshShellCloseRequest {
+  string shell_id = 1;
+  bool force = 2;
+}
+
+message SshShellCloseResponse {
+  bool closed = 1;
+}

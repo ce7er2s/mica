@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package remote_mcp.v1;
+
+option go_package = "cmd-remote-mcp/gen/remote_mcp/v1;remotemcpv1";
+
+import "google/protobuf/struct.proto";
+
+// Error body for failed tool results (MCP isError=true).
+// Known code values are listed in design/tools.md.
+message ToolError {
+  string code = 1;
+  string message = 2;
+  google.protobuf.Struct details = 3;
+}
+
+message ToolErrorResponse {
+  ToolError error = 1;
+}
