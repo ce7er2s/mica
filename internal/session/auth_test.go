@@ -118,6 +118,9 @@ exit 1
 	if !strings.Contains(logText, "-l admin") || !strings.Contains(logText, "PubkeyAuthentication=no") {
 		t.Fatalf("unexpected master args:\n%s", logText)
 	}
+	if strings.Contains(logText, "ControlPersist") {
+		t.Fatalf("master args must not use ControlPersist with -N:\n%s", logText)
+	}
 	if _, err := manager.Disconnect(s.ID()); err != nil {
 		t.Fatal(err)
 	}

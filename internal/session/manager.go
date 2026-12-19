@@ -240,7 +240,7 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 	if m.cfg.ExplicitConfig && m.cfg.SSHConfigPath != "" {
 		args = append(args, "-F", m.cfg.SSHConfigPath)
 	}
-	args = append(args, "-M", "-S", sock, "-N", "-o", "ControlPersist=600")
+	args = append(args, "-M", "-S", sock, "-N")
 
 	if attempt.cred == nil {
 		args = append(args, "-o", "BatchMode=yes")

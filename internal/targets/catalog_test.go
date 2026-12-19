@@ -77,3 +77,39 @@ Host hidden
 		t.Fatalf("expected empty tag list, got %#v", filtered)
 	}
 }
+
+func TestCatalogStrictHostKeyVerification(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh not installed")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	kh := filepath.Join(dir, "known_hosts")
+	cfg := `
+Host strict-host
+    # @mcp allow tags=strict
+    HostName 10.0.0.9
+    User root
+    StrictHostKeyChecking yes
+    UserKnownHostsFile ` + kh + `
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCatalog(path, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list, err := c.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("unexpected list: %#v", list)
+	}
+	if list[0].HostKeyVerification != "enabled" {
+		t.Fatalf("expected enabled host key verification, got %q", list[0].HostKeyVerification)
+	}
+	if list[0].Warnings == nil || len(list[0].Warnings) != 0 {
+		t.Fatalf("expected non-nil empty warnings, got %#v", list[0].Warnings)
+	}
+}

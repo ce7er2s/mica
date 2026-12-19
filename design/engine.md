@@ -29,17 +29,15 @@ internal/audit/            structured audit logging without secrets
 Each `session_id` has one long-lived master connection reused by all channels:
 
 ```
-ssh -M -S <control_socket> \
-    -o ControlMaster=yes \
-    -o ControlPersist=600 \
-    <alias>
+ssh -M -S <control_socket> -N <alias>
 ```
 
 Exact flags will be tuned during implementation. The master process is owned and
 supervised by the Go server. The control socket lives in a private runtime
 directory, either `$XDG_RUNTIME_DIR/remote-mcp/<session_id>.sock` or fallback
-`~/.local/run/remote-mcp/` with mode `0700`. `ControlPersist` is a cleanup
-fallback if the server dies unexpectedly.
+`~/.local/run/remote-mcp/` with mode `0700`. Do not add `ControlPersist` here:
+with `-N` it makes OpenSSH fork the master into the background and exit, so the
+server loses supervision of the foreground master process.
 
 Exec and file operations run `ssh -S <sock> <alias> ...`, opening a new channel
 over the existing authenticated transport. A shell is a long-lived

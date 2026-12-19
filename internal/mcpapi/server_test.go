@@ -105,3 +105,17 @@ Host lab-1
 		t.Fatalf("expected target_not_found, got %q", errText)
 	}
 }
+
+func TestNonNilStringsPreservesEmptySlice(t *testing.T) {
+	out := nonNilStrings([]string{})
+	if out == nil || len(out) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", out)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "[]" {
+		t.Fatalf("expected [], got %s", b)
+	}
+}

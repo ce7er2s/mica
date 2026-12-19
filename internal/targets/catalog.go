@@ -187,11 +187,11 @@ func (c *Catalog) resolve(ctx context.Context, alias string, d sshconfig.Directi
 	knownHosts := strings.ToLower(strings.Join(vals["userknownhostsfile"], " "))
 	verification := "unknown"
 	switch strict {
-	case "no":
+	case "no", "false":
 		verification = "disabled"
 	case "accept-new":
 		verification = "accept-new"
-	case "yes", "ask":
+	case "yes", "true", "ask":
 		verification = "enabled"
 	}
 	if strings.Contains(knownHosts, "/dev/null") || knownHosts == "none" {
