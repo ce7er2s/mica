@@ -127,11 +127,11 @@ type SshConnectOutput struct {
 }
 
 func (a *API) connect(ctx context.Context, _ *mcp.CallToolRequest, in SshConnectInput) (*mcp.CallToolResult, any, error) {
+	preferred := ""
 	if in.PreferredAuth != nil && *in.PreferredAuth != "" {
 		switch *in.PreferredAuth {
-		case "ssh_config":
-		case "vault", "static":
-			return errorResult(toolerr.New("auth_no_candidates", "only ssh_config authentication is available in this build"))
+		case "ssh_config", "vault", "static":
+			preferred = *in.PreferredAuth
 		default:
 			return errorResult(toolerr.Newf("invalid_argument", "unknown preferred_auth %q", *in.PreferredAuth))
 		}
@@ -140,7 +140,7 @@ func (a *API) connect(ctx context.Context, _ *mcp.CallToolRequest, in SshConnect
 	if err != nil {
 		return errorResult(err)
 	}
-	s, err := a.manager.Connect(ctx, profile)
+	s, err := a.manager.Connect(ctx, profile, session.ConnectOptions{PreferredAuth: preferred})
 	if err != nil {
 		return errorResult(err)
 	}

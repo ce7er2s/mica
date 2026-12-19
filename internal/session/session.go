@@ -34,6 +34,7 @@ type Session struct {
 	alias          string
 	user           string
 	authSource     string
+	sudoPassword   []byte
 	sshBinary      string
 	sshConfigPath  string
 	explicitConfig bool

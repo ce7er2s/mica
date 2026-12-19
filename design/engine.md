@@ -95,10 +95,10 @@ cached in the session and used for archive compression strategy selection.
 
 ## Askpass helper
 
-The same binary is invoked as `remote-mcp --askpass` or an equivalent
-subcommand. The parent sets `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force`, and
-passes the password through an inherited pipe file descriptor, for example via
-Go `ExtraFiles`; the environment carries only the fd number.
+The same binary is invoked through `SSH_ASKPASS` with `REMOTE_MCP_ASKPASS=1`.
+The parent sets `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force`, and passes the
+password through a private `0600` temporary file in the runtime directory; the
+environment carries only its path. The file is removed after the attempt.
 
 The helper reads one password line, writes it to stdout and exits 0. For
 non-password prompts such as host-key confirmation it writes nothing and exits

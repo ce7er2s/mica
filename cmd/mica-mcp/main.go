@@ -11,12 +11,16 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/ce7er2s/mica/internal/auth"
 	"github.com/ce7er2s/mica/internal/mcpapi"
 	"github.com/ce7er2s/mica/internal/session"
 	"github.com/ce7er2s/mica/internal/targets"
 )
 
 func main() {
+	if os.Getenv(auth.AskpassEnv) == "1" {
+		os.Exit(auth.AskpassMain(os.Args))
+	}
 	var (
 		configPath = flag.String("config", "", "path to ssh config (default ~/.ssh/config)")
 		runtimeDir = flag.String("runtime-dir", "", "directory for control sockets")

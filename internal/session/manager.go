@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ce7er2s/mica/internal/auth"
 	"github.com/ce7er2s/mica/internal/targets"
 	"github.com/ce7er2s/mica/internal/toolerr"
 )
@@ -27,12 +28,20 @@ type ManagerConfig struct {
 	IdleTTL        time.Duration
 	MaxOutputBytes int
 	ConnectTimeout time.Duration
+	AuthChain      *auth.Chain
+	AskpassPath    string
+}
+
+type ConnectOptions struct {
+	PreferredAuth string
 }
 
 type Manager struct {
-	cfg      ManagerConfig
-	mu       sync.Mutex
-	sessions map[string]*Session
+	cfg         ManagerConfig
+	mu          sync.Mutex
+	sessions    map[string]*Session
+	authChain   *auth.Chain
+	askpassPath string
 }
 
 func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
@@ -54,9 +63,21 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 	if err := os.MkdirAll(cfg.RuntimeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create runtime dir: %w", err)
 	}
+	chain := cfg.AuthChain
+	if chain == nil {
+		chain = auth.NewChainFromEnv()
+	}
+	askpass := cfg.AskpassPath
+	if askpass == "" {
+		if exe, err := os.Executable(); err == nil {
+			askpass = exe
+		}
+	}
 	m := &Manager{
-		cfg:      cfg,
-		sessions: make(map[string]*Session),
+		cfg:         cfg,
+		sessions:    make(map[string]*Session),
+		authChain:   chain,
+		askpassPath: askpass,
 	}
 	go m.cleanupLoop(ctx)
 	return m, nil
@@ -103,20 +124,184 @@ func (m *Manager) cleanupExpired() {
 	}
 }
 
-func (m *Manager) Connect(ctx context.Context, profile targets.Profile) (*Session, error) {
+type authAttempt struct {
+	source string
+	cred   *auth.Credential
+}
+
+func (m *Manager) Connect(ctx context.Context, profile targets.Profile, opts ConnectOptions) (*Session, error) {
+	creds := m.authChain.Candidates(ctx, profile.Alias)
+	attempts := []authAttempt{{source: "ssh_config"}}
+	for i := range creds {
+		c := creds[i]
+		attempts = append(attempts, authAttempt{source: c.Source, cred: &c})
+	}
+	attempts = reorderAttempts(attempts, opts.PreferredAuth)
+
+	var (
+		lastErr   error
+		details   []map[string]any
+		succeeded *Session
+	)
+	for _, attempt := range attempts {
+		s, err := m.connectAttempt(ctx, profile, attempt, creds)
+		if err == nil {
+			succeeded = s
+			break
+		}
+		lastErr = err
+		entry := map[string]any{"source": attempt.source}
+		if attempt.cred != nil && attempt.cred.User != "" {
+			entry["user"] = attempt.cred.User
+		}
+		if te, ok := toolerr.As(err); ok {
+			entry["code"] = te.Code
+			entry["message"] = te.Message
+		} else {
+			entry["message"] = err.Error()
+		}
+		details = append(details, entry)
+	}
+	if succeeded == nil {
+		if len(attempts) == 1 && lastErr != nil {
+			return nil, lastErr
+		}
+		if lastErr == nil {
+			lastErr = toolerr.New("auth_no_candidates", "no authentication candidates available")
+		}
+		return nil, toolerr.WithDetails("auth_failed", "all authentication attempts failed", map[string]any{"attempts": details, "last_error": lastErr.Error()})
+	}
+	m.mu.Lock()
+	m.sessions[succeeded.id] = succeeded
+	m.mu.Unlock()
+	return succeeded, nil
+}
+
+func reorderAttempts(attempts []authAttempt, preferred string) []authAttempt {
+	if preferred == "" || preferred == "ssh_config" {
+		return attempts
+	}
+	var first, rest []authAttempt
+	for _, a := range attempts {
+		if a.source == preferred {
+			first = append(first, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	return append(first, rest...)
+}
+
+func findSudoPassword(cred *auth.Credential, candidates []auth.Credential, user string) []byte {
+	if cred != nil {
+		if cred.SudoPassword != "" {
+			return []byte(cred.SudoPassword)
+		}
+		if cred.AuthMethod == "password" && cred.Password != "" {
+			return []byte(cred.Password)
+		}
+	}
+	for _, c := range candidates {
+		if c.User != user {
+			continue
+		}
+		if c.SudoPassword != "" {
+			return []byte(c.SudoPassword)
+		}
+		if c.AuthMethod == "password" && c.Password != "" {
+			return []byte(c.Password)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, attempt authAttempt, allCreds []auth.Credential) (*Session, error) {
 	id, err := newID()
 	if err != nil {
 		return nil, toolerr.Newf("internal_error", "generate session id: %v", err)
 	}
 	sock := filepath.Join(m.cfg.RuntimeDir, id+".sock")
 
+	var (
+		cleanups []func()
+		env      = append([]string(nil), os.Environ()...)
+	)
+	defer func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}()
+
+	user := profile.User
+	authSource := "ssh_config"
+	var sudoPassword []byte
+
 	args := []string{}
 	if m.cfg.ExplicitConfig && m.cfg.SSHConfigPath != "" {
 		args = append(args, "-F", m.cfg.SSHConfigPath)
 	}
-	args = append(args, "-M", "-S", sock, "-N", "-o", "BatchMode=yes", "-o", "ControlPersist=600", profile.Alias)
+	args = append(args, "-M", "-S", sock, "-N", "-o", "ControlPersist=600")
+
+	if attempt.cred == nil {
+		args = append(args, "-o", "BatchMode=yes")
+		sudoPassword = findSudoPassword(nil, allCreds, user)
+	} else {
+		cred := attempt.cred
+		authSource = cred.Source
+		if cred.User != "" {
+			user = cred.User
+		}
+		sudoPassword = findSudoPassword(cred, allCreds, user)
+		if cred.User != "" {
+			args = append(args, "-l", cred.User)
+		}
+		switch cred.AuthMethod {
+		case "publickey":
+			keyPath := cred.PrivateKeyPath
+			if cred.PrivateKey != "" {
+				tmp, cleanup, err := writeTempSecret(m.cfg.RuntimeDir, "mica-key-*", []byte(cred.PrivateKey))
+				if err != nil {
+					return nil, toolerr.WithDetails("auth_failed", "failed to prepare private key", map[string]any{"error": err.Error()})
+				}
+				cleanups = append(cleanups, cleanup)
+				keyPath = tmp
+			}
+			if keyPath == "" {
+				return nil, toolerr.New("auth_failed", "publickey credential has no key data or key path")
+			}
+			args = append(args, "-i", keyPath, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes")
+		case "password":
+			if cred.Password == "" {
+				return nil, toolerr.New("auth_failed", "password credential is empty")
+			}
+			if m.askpassPath == "" {
+				return nil, toolerr.New("auth_failed", "askpass helper path is not available")
+			}
+			tmp, cleanup, err := writeTempSecret(m.cfg.RuntimeDir, "mica-askpass-*", []byte(cred.Password))
+			if err != nil {
+				return nil, toolerr.WithDetails("auth_failed", "failed to prepare askpass secret", map[string]any{"error": err.Error()})
+			}
+			cleanups = append(cleanups, cleanup)
+			env = append(env,
+				auth.AskpassEnv+"=1",
+				auth.AskpassFileEnv+"="+tmp,
+				"SSH_ASKPASS="+m.askpassPath,
+				"SSH_ASKPASS_REQUIRE=force",
+			)
+			args = append(args,
+				"-o", "BatchMode=no",
+				"-o", "PubkeyAuthentication=no",
+				"-o", "PreferredAuthentications=password,keyboard-interactive",
+				"-o", "NumberOfPasswordPrompts=1",
+			)
+		default:
+			return nil, toolerr.Newf("auth_failed", "unsupported auth method %q", cred.AuthMethod)
+		}
+	}
+	args = append(args, profile.Alias)
 
 	cmd := exec.Command(m.cfg.SSHBinary, args...)
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard
 	stderr := &safeBuffer{max: 64 * 1024}
@@ -126,14 +311,16 @@ func (m *Manager) Connect(ctx context.Context, profile targets.Profile) (*Sessio
 	s := &Session{
 		id:                id,
 		alias:             profile.Alias,
-		user:              profile.User,
-		authSource:        "ssh_config",
+		user:              user,
+		authSource:        authSource,
+		sudoPassword:      sudoPassword,
 		sshBinary:         m.cfg.SSHBinary,
 		sshConfigPath:     m.cfg.SSHConfigPath,
 		explicitConfig:    m.cfg.ExplicitConfig,
 		controlPath:       sock,
 		profile:           profile,
 		env:               map[string]string{},
+		shells:            make(map[string]*Shell),
 		maxOutputBytes:    m.cfg.MaxOutputBytes,
 		createdAt:         time.Now(),
 		masterDone:        make(chan struct{}),
@@ -142,7 +329,7 @@ func (m *Manager) Connect(ctx context.Context, profile targets.Profile) (*Sessio
 		controlPersistTTL: 600 * time.Second,
 	}
 	s.lastActivity.Store(time.Now().UnixNano())
-	if profile.User == "root" {
+	if user == "root" {
 		v := true
 		s.isRoot = &v
 	}
@@ -162,11 +349,31 @@ func (m *Manager) Connect(ctx context.Context, profile targets.Profile) (*Sessio
 		s.killMaster()
 		return nil, err
 	}
-
-	m.mu.Lock()
-	m.sessions[id] = s
-	m.mu.Unlock()
 	return s, nil
+}
+
+func writeTempSecret(dir, pattern string, data []byte) (string, func(), error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return path, cleanup, nil
 }
 
 func (m *Manager) waitReady(ctx context.Context, s *Session) error {
@@ -178,15 +385,7 @@ func (m *Manager) waitReady(ctx context.Context, s *Session) error {
 	for {
 		select {
 		case <-s.masterDone:
-			msg := strings.TrimSpace(s.masterStderr.String())
-			details := map[string]any{"alias": s.alias}
-			if msg != "" {
-				details["stderr"] = msg
-			}
-			if s.masterWaitErr != nil {
-				details["error"] = s.masterWaitErr.Error()
-			}
-			return toolerr.WithDetails("connection_failed", "SSH connection failed", details)
+			return classifySSHError(s.alias, strings.TrimSpace(s.masterStderr.String()), s.masterWaitErr)
 		case <-ctx.Done():
 			s.killMaster()
 			return ctx.Err()
@@ -201,6 +400,29 @@ func (m *Manager) waitReady(ctx context.Context, s *Session) error {
 				return nil
 			}
 		}
+	}
+}
+
+func classifySSHError(alias, stderr string, err error) *toolerr.Error {
+	details := map[string]any{"alias": alias}
+	if stderr != "" {
+		details["stderr"] = stderr
+	}
+	if err != nil {
+		details["error"] = err.Error()
+	}
+	lower := strings.ToLower(stderr)
+	switch {
+	case strings.Contains(lower, "host key verification failed"),
+		strings.Contains(lower, "remote host identification has changed"),
+		strings.Contains(lower, "no matching host key type"):
+		return toolerr.WithDetails("host_key_verification_failed", "SSH host key verification failed", details)
+	case strings.Contains(lower, "permission denied"),
+		strings.Contains(lower, "authentication failed"),
+		strings.Contains(lower, "too many authentication failures"):
+		return toolerr.WithDetails("auth_failed", "SSH authentication failed", details)
+	default:
+		return toolerr.WithDetails("connection_failed", "SSH connection failed", details)
 	}
 }
 

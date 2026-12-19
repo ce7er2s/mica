@@ -82,12 +82,13 @@ stdin. OpenSSH askpass is used instead. The server sets
 `SSH_ASKPASS_REQUIRE=force`. The latter requires OpenSSH 8.4 or newer, which is
 documented as a requirement.
 
-The password is passed to the helper through an inherited pipe file descriptor
-specified by an environment variable such as `REMOTE_MCP_ASKPASS_FD=3`. The
-secret is not in argv and not in an environment value. The askpass helper
-answers only password prompts. If OpenSSH asks a host-key confirmation
-question, the helper exits non-zero, so an unknown host key with
-`StrictHostKeyChecking=ask` fails instead of being accepted automatically.
+The password is passed to the helper through a private temporary file in the
+runtime directory with mode `0600`; the environment carries only the file path.
+The secret is not in argv and not in an environment value, and the file is
+removed after the authentication attempt. The askpass helper answers only
+password prompts. If OpenSSH asks a host-key confirmation question, the helper
+exits non-zero, so an unknown host key with `StrictHostKeyChecking=ask` fails
+instead of being accepted automatically.
 
 Key-only attempts run with `BatchMode=yes`, so ssh fails fast instead of waiting
 for a human terminal. Host key checking itself remains governed by native
