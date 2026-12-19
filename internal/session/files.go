@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -62,6 +63,11 @@ type DownloadResult struct {
 	Archive       *ArchiveInfo `json:"archive"`
 }
 
+type remoteEntry struct {
+	kind byte
+	path string
+}
+
 func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -76,57 +82,54 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 	if err := validateCompression(req.Compression); err != nil {
 		return UploadResult{}, err
 	}
-	if strings.ContainsAny(req.RemotePath, "*?[") {
-		return UploadResult{}, toolerr.New("unsupported_argument_combination", "wildcard remote destination is not supported")
-	}
 	if req.RemotePath == "" {
 		return UploadResult{}, toolerr.New("path_invalid", "remote_path is required")
 	}
+	if strings.ContainsAny(req.RemotePath, "*?[") {
+		return UploadResult{}, toolerr.New("unsupported_argument_combination", "wildcard remote destination is not supported")
+	}
 
-	var localPath string
-	var inlineData []byte
-	var inline bool
-	sources := 0
+	var (
+		inline      bool
+		inlineData  []byte
+		localPaths  []string
+		sourceCount int
+	)
 	if req.LocalPath != nil {
-		sources++
+		sourceCount++
 	}
 	if req.Content != nil {
-		sources++
+		sourceCount++
 	}
 	if req.ContentBase64 != nil {
-		sources++
+		sourceCount++
 	}
-	if sources != 1 {
+	if sourceCount != 1 {
 		return UploadResult{}, toolerr.New("unsupported_argument_combination", "exactly one of local_path, content or content_base64 is required")
 	}
 
-	var sourceSize int64
 	switch {
 	case req.LocalPath != nil:
-		localPath = *req.LocalPath
-		if localPath == "" {
-			return UploadResult{}, toolerr.New("path_invalid", "local_path is empty")
-		}
-		abs, err := filepath.Abs(localPath)
+		expanded, err := expandLocalPaths(*req.LocalPath)
 		if err != nil {
-			return UploadResult{}, toolerr.WithDetails("local_io_error", "resolve local path failed", map[string]any{"error": err.Error()})
+			return UploadResult{}, err
 		}
-		localPath = abs
-		info, err := os.Stat(localPath)
-		if err != nil {
-			return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
+		for _, lp := range expanded {
+			info, err := os.Stat(lp)
+			if err != nil {
+				return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
+			}
+			if info.IsDir() {
+				return UploadResult{}, toolerr.New("unsupported_argument_combination", "directory upload is not implemented yet")
+			}
+			if !info.Mode().IsRegular() {
+				return UploadResult{}, toolerr.New("path_invalid", "local_path must select regular files")
+			}
 		}
-		if info.IsDir() {
-			return UploadResult{}, toolerr.New("unsupported_argument_combination", "directory upload is not implemented yet")
-		}
-		if !info.Mode().IsRegular() {
-			return UploadResult{}, toolerr.New("path_invalid", "local_path must be a regular file")
-		}
-		sourceSize = info.Size()
+		localPaths = expanded
 	case req.Content != nil:
 		inline = true
 		inlineData = []byte(*req.Content)
-		sourceSize = int64(len(inlineData))
 	case req.ContentBase64 != nil:
 		inline = true
 		data, err := base64.StdEncoding.DecodeString(*req.ContentBase64)
@@ -134,7 +137,6 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 			return UploadResult{}, toolerr.Newf("invalid_argument", "invalid content_base64: %v", err)
 		}
 		inlineData = data
-		sourceSize = int64(len(inlineData))
 	}
 
 	mode := ""
@@ -145,56 +147,173 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 		mode = *req.Mode
 	}
 
-	dest := s.resolveRemotePathLocked(req.RemotePath)
-	kind, err := s.remoteStatLocked(ctx, dest)
+	destBase := s.resolveRemotePathLocked(req.RemotePath)
+	kind, err := s.remoteStatLocked(ctx, destBase)
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if kind == 'd' || strings.HasSuffix(req.RemotePath, "/") {
-		if inline || localPath == "" {
+	trailingSlash := strings.HasSuffix(req.RemotePath, "/")
+	destIsDir := kind == 'd' || trailingSlash
+	if trailingSlash && kind == 'f' {
+		return UploadResult{}, toolerr.New("destination_not_directory", "remote_path is an existing non-directory")
+	}
+
+	if inline {
+		if destIsDir {
 			return UploadResult{}, toolerr.New("path_invalid", "remote_path must be a file path for inline content")
 		}
-		dest = path.Join(dest, path.Base(filepath.ToSlash(localPath)))
+		used, err := s.uploadOneLocked(ctx, "", inlineData, true, destBase, mode, req.Transfer)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		s.touch()
+		return UploadResult{
+			RemotePath:   destBase,
+			Bytes:        uint64(len(inlineData)),
+			MatchedCount: 1,
+			Transfer:     used,
+			Archive:      nil,
+		}, nil
 	}
 
-	transferMode := s.effectiveTransfer(req.Transfer)
-	var used string
-	switch transferMode {
-	case "stream":
-		if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
-			return UploadResult{}, err
+	if len(localPaths) == 1 {
+		lp := localPaths[0]
+		info, err := os.Stat(lp)
+		if err != nil {
+			return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
 		}
-		used = "stream"
-	case "sftp":
-		if err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
-			return UploadResult{}, err
-		}
-		s.capabilities.SFTP = true
-		used = "sftp"
-	case "auto":
-		err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode)
-		if err == nil {
-			s.capabilities.SFTP = true
-			used = "sftp"
-		} else {
-			s.capabilities.SFTP = false
-			if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
-				return UploadResult{}, err
+		dest := destBase
+		if destIsDir {
+			if kind == 'n' {
+				if err := s.ensureRemoteDirLocked(ctx, destBase); err != nil {
+					return UploadResult{}, err
+				}
 			}
-			used = "stream"
+			dest = path.Join(destBase, path.Base(filepath.ToSlash(lp)))
 		}
-	default:
-		return UploadResult{}, toolerr.Newf("invalid_argument", "unknown transfer mode %q", transferMode)
+		used, err := s.uploadOneLocked(ctx, lp, nil, false, dest, mode, req.Transfer)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		s.touch()
+		return UploadResult{
+			RemotePath:   dest,
+			Bytes:        uint64(info.Size()),
+			MatchedCount: 1,
+			Transfer:     used,
+			Archive:      nil,
+		}, nil
 	}
 
+	if kind == 'f' {
+		return UploadResult{}, toolerr.New("destination_not_directory", "multiple sources require a remote destination directory")
+	}
+	if kind != 'd' {
+		if err := s.ensureRemoteDirLocked(ctx, destBase); err != nil {
+			return UploadResult{}, err
+		}
+	}
+	destDir := destBase
+	var (
+		totalBytes uint64
+		used       string
+	)
+	for _, lp := range localPaths {
+		info, err := os.Stat(lp)
+		if err != nil {
+			return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
+		}
+		dest := path.Join(destDir, path.Base(filepath.ToSlash(lp)))
+		u, err := s.uploadOneLocked(ctx, lp, nil, false, dest, mode, req.Transfer)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		if used == "" {
+			used = u
+		}
+		totalBytes += uint64(info.Size())
+	}
 	s.touch()
 	return UploadResult{
-		RemotePath:   dest,
-		Bytes:        uint64(sourceSize),
-		MatchedCount: 1,
+		RemotePath:   destDir,
+		Bytes:        totalBytes,
+		MatchedCount: uint32(len(localPaths)),
 		Transfer:     used,
 		Archive:      nil,
 	}, nil
+}
+
+func expandLocalPaths(pattern string) ([]string, error) {
+	if pattern == "" {
+		return nil, toolerr.New("path_invalid", "local_path is empty")
+	}
+	if strings.ContainsAny(pattern, "*?[") {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return nil, toolerr.Newf("path_invalid", "invalid local glob %q: %v", pattern, err)
+		}
+		if len(matches) == 0 {
+			return nil, toolerr.Newf("no_files_matched", "no local files matched %q", pattern)
+		}
+		out := make([]string, 0, len(matches))
+		for _, m := range matches {
+			abs, err := filepath.Abs(m)
+			if err != nil {
+				return nil, toolerr.WithDetails("local_io_error", "resolve local path failed", map[string]any{"error": err.Error()})
+			}
+			out = append(out, abs)
+		}
+		sort.Strings(out)
+		return out, nil
+	}
+	abs, err := filepath.Abs(pattern)
+	if err != nil {
+		return nil, toolerr.WithDetails("local_io_error", "resolve local path failed", map[string]any{"error": err.Error()})
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return nil, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
+	}
+	return []string{abs}, nil
+}
+
+func (s *Session) uploadOneLocked(ctx context.Context, localPath string, inlineData []byte, inline bool, dest, mode string, transferOverride *string) (string, error) {
+	switch s.effectiveTransfer(transferOverride) {
+	case "stream":
+		if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
+			return "", err
+		}
+		return "stream", nil
+	case "sftp":
+		if err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
+			s.sftpProbed = true
+			s.capabilities.SFTP = false
+			return "", err
+		}
+		s.sftpProbed = true
+		s.capabilities.SFTP = true
+		return "sftp", nil
+	case "auto":
+		if s.sftpProbed && !s.capabilities.SFTP {
+			if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
+				return "", err
+			}
+			return "stream", nil
+		}
+		err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode)
+		if err == nil {
+			s.sftpProbed = true
+			s.capabilities.SFTP = true
+			return "sftp", nil
+		}
+		s.sftpProbed = true
+		s.capabilities.SFTP = false
+		if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
+			return "", err
+		}
+		return "stream", nil
+	default:
+		return "", toolerr.Newf("invalid_argument", "unknown transfer mode %q", s.effectiveTransfer(transferOverride))
+	}
 }
 
 func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) {
@@ -213,120 +332,269 @@ func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadRe
 	if req.RemotePath == "" {
 		return DownloadResult{}, toolerr.New("path_invalid", "remote_path is required")
 	}
+
+	var (
+		entries       []remoteEntry
+		resolvedInput string
+	)
 	if strings.ContainsAny(req.RemotePath, "*?[") {
-		return DownloadResult{}, toolerr.New("unsupported_argument_combination", "wildcard selection is not implemented yet")
+		resolvedInput = s.resolveRemotePathLocked(req.RemotePath)
+		found, err := s.expandRemoteGlobLocked(ctx, resolvedInput)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		if len(found) == 0 {
+			return DownloadResult{}, toolerr.Newf("no_files_matched", "no remote files matched %q", req.RemotePath)
+		}
+		entries = found
+	} else {
+		src := s.resolveRemotePathLocked(req.RemotePath)
+		kind, err := s.remoteStatLocked(ctx, src)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		if kind == 'n' {
+			return DownloadResult{}, toolerr.Newf("transfer_failed", "remote path %q does not exist", src)
+		}
+		if kind == 'd' {
+			return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download is not implemented yet")
+		}
+		resolvedInput = src
+		entries = []remoteEntry{{kind: 'f', path: src}}
 	}
-	src := s.resolveRemotePathLocked(req.RemotePath)
-	kind, err := s.remoteStatLocked(ctx, src)
-	if err != nil {
-		return DownloadResult{}, err
-	}
-	if kind == 'd' {
-		return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download is not implemented yet")
-	}
-	if kind == 'n' {
-		return DownloadResult{}, toolerr.Newf("transfer_failed", "remote path %q does not exist", src)
+	for _, e := range entries {
+		if e.kind == 'd' {
+			return DownloadResult{}, toolerr.New("unsupported_argument_combination", "directory download is not implemented yet")
+		}
 	}
 
-	localDest := ""
-	inline := req.LocalPath == nil
-	if !inline {
-		lp := *req.LocalPath
-		if lp == "" {
-			return DownloadResult{}, toolerr.New("path_invalid", "local_path is empty")
+	if req.LocalPath == nil {
+		if len(entries) != 1 {
+			return DownloadResult{}, toolerr.New("inline_content_too_large", "multiple files require local_path")
 		}
+		data, used, err := s.downloadInlineLocked(ctx, entries[0].path, defaultInlineLimit, req.Transfer)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		v := base64.StdEncoding.EncodeToString(data)
+		s.touch()
+		return DownloadResult{
+			RemotePath:    entries[0].path,
+			Bytes:         uint64(len(data)),
+			MatchedCount:  1,
+			Transfer:      used,
+			LocalPath:     nil,
+			ContentBase64: &v,
+			Archive:       nil,
+		}, nil
+	}
+
+	lp := *req.LocalPath
+	if lp == "" {
+		return DownloadResult{}, toolerr.New("path_invalid", "local_path is empty")
+	}
+	info, statErr := os.Stat(lp)
+	existingDir := statErr == nil && info.IsDir()
+	trailingSlash := strings.HasSuffix(lp, "/") || strings.HasSuffix(lp, string(os.PathSeparator))
+
+	if len(entries) == 1 {
+		src := entries[0].path
 		dest := lp
-		if strings.HasSuffix(lp, string(os.PathSeparator)) || strings.HasSuffix(lp, "/") {
+		if existingDir || trailingSlash {
+			if statErr == nil && !info.IsDir() {
+				return DownloadResult{}, toolerr.New("destination_not_directory", "local_path is an existing non-directory")
+			}
+			if err := os.MkdirAll(lp, 0o755); err != nil {
+				return DownloadResult{}, toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
+			}
 			dest = filepath.Join(lp, path.Base(src))
-		} else if info, err := os.Stat(lp); err == nil && info.IsDir() {
-			dest = filepath.Join(lp, path.Base(src))
+		} else if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return DownloadResult{}, toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
 		}
-		localDest = dest
+		used, size, err := s.downloadOneLocked(ctx, src, dest, req.Transfer)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		v := dest
+		s.touch()
+		return DownloadResult{
+			RemotePath:    src,
+			Bytes:         size,
+			MatchedCount:  1,
+			Transfer:      used,
+			LocalPath:     &v,
+			ContentBase64: nil,
+			Archive:       nil,
+		}, nil
 	}
 
-	transferMode := s.effectiveTransfer(req.Transfer)
+	if statErr == nil && !existingDir {
+		return DownloadResult{}, toolerr.New("destination_not_directory", "multiple sources require a local destination directory")
+	}
+	if err := os.MkdirAll(lp, 0o755); err != nil {
+		return DownloadResult{}, toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
+	}
+	var (
+		totalBytes uint64
+		used       string
+	)
+	for _, e := range entries {
+		dest := filepath.Join(lp, path.Base(e.path))
+		u, size, err := s.downloadOneLocked(ctx, e.path, dest, req.Transfer)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		if used == "" {
+			used = u
+		}
+		totalBytes += size
+	}
+	outLocal := lp
+	s.touch()
+	return DownloadResult{
+		RemotePath:    resolvedInput,
+		Bytes:         totalBytes,
+		MatchedCount:  uint32(len(entries)),
+		Transfer:      used,
+		LocalPath:     &outLocal,
+		ContentBase64: nil,
+		Archive:       nil,
+	}, nil
+}
+
+func (s *Session) downloadOneLocked(ctx context.Context, src, localDest string, transferOverride *string) (string, uint64, error) {
+	runStream := func() error {
+		if err := s.streamDownloadLocked(ctx, src, localDest); err != nil {
+			return err
+		}
+		return nil
+	}
+	runSFTP := func() error {
+		if err := s.sftpDownloadLocked(ctx, src, localDest); err != nil {
+			return err
+		}
+		return nil
+	}
 	var used string
-	var data []byte
-	var outLocal *string
-	switch transferMode {
+	switch s.effectiveTransfer(transferOverride) {
 	case "stream":
-		if inline {
-			data, err = s.streamDownloadInlineLocked(ctx, src, defaultInlineLimit)
-		} else {
-			err = s.streamDownloadLocked(ctx, src, localDest)
-			if err == nil {
-				v := localDest
-				outLocal = &v
-			}
+		if err := runStream(); err != nil {
+			return "", 0, err
 		}
 		used = "stream"
 	case "sftp":
-		if inline {
-			data, err = s.sftpDownloadInlineLocked(ctx, src, defaultInlineLimit)
-		} else {
-			err = s.sftpDownloadLocked(ctx, src, localDest)
-			if err == nil {
-				v := localDest
-				outLocal = &v
-			}
+		if err := runSFTP(); err != nil {
+			s.sftpProbed = true
+			s.capabilities.SFTP = false
+			return "", 0, err
 		}
-		if err == nil {
-			s.capabilities.SFTP = true
-		}
+		s.sftpProbed = true
+		s.capabilities.SFTP = true
 		used = "sftp"
 	case "auto":
-		if inline {
-			data, err = s.sftpDownloadInlineLocked(ctx, src, defaultInlineLimit)
-		} else {
-			err = s.sftpDownloadLocked(ctx, src, localDest)
-		}
-		if err == nil {
+		if s.sftpProbed && !s.capabilities.SFTP {
+			if err := runStream(); err != nil {
+				return "", 0, err
+			}
+			used = "stream"
+		} else if err := runSFTP(); err == nil {
+			s.sftpProbed = true
 			s.capabilities.SFTP = true
 			used = "sftp"
 		} else {
+			s.sftpProbed = true
 			s.capabilities.SFTP = false
-			if inline {
-				data, err = s.streamDownloadInlineLocked(ctx, src, defaultInlineLimit)
-			} else {
-				err = s.streamDownloadLocked(ctx, src, localDest)
-			}
-			if err == nil && !inline {
-				v := localDest
-				outLocal = &v
+			if err := runStream(); err != nil {
+				return "", 0, err
 			}
 			used = "stream"
 		}
 	default:
-		return DownloadResult{}, toolerr.Newf("invalid_argument", "unknown transfer mode %q", transferMode)
+		return "", 0, toolerr.Newf("invalid_argument", "unknown transfer mode %q", s.effectiveTransfer(transferOverride))
 	}
-	if err != nil {
-		return DownloadResult{}, err
-	}
-
-	var contentB64 *string
 	var size uint64
-	if inline {
-		if len(data) > defaultInlineLimit {
-			return DownloadResult{}, toolerr.New("inline_content_too_large", "file exceeds inline download limit")
+	if info, err := os.Stat(localDest); err == nil {
+		size = uint64(info.Size())
+	}
+	return used, size, nil
+}
+
+func (s *Session) downloadInlineLocked(ctx context.Context, src string, limit int, transferOverride *string) ([]byte, string, error) {
+	switch s.effectiveTransfer(transferOverride) {
+	case "stream":
+		data, err := s.streamDownloadInlineLocked(ctx, src, limit)
+		return data, "stream", err
+	case "sftp":
+		data, err := s.sftpDownloadInlineLocked(ctx, src, limit)
+		if err != nil {
+			s.sftpProbed = true
+			s.capabilities.SFTP = false
+			return nil, "", err
 		}
-		v := base64.StdEncoding.EncodeToString(data)
-		contentB64 = &v
-		size = uint64(len(data))
-	} else if localDest != "" {
-		if info, err := os.Stat(localDest); err == nil {
-			size = uint64(info.Size())
+		s.sftpProbed = true
+		s.capabilities.SFTP = true
+		return data, "sftp", nil
+	case "auto":
+		if s.sftpProbed && !s.capabilities.SFTP {
+			data, err := s.streamDownloadInlineLocked(ctx, src, limit)
+			return data, "stream", err
+		}
+		data, err := s.sftpDownloadInlineLocked(ctx, src, limit)
+		if err == nil {
+			s.sftpProbed = true
+			s.capabilities.SFTP = true
+			return data, "sftp", nil
+		}
+		s.sftpProbed = true
+		s.capabilities.SFTP = false
+		data, err = s.streamDownloadInlineLocked(ctx, src, limit)
+		return data, "stream", err
+	default:
+		return nil, "", toolerr.Newf("invalid_argument", "unknown transfer mode %q", s.effectiveTransfer(transferOverride))
+	}
+}
+
+func (s *Session) expandRemoteGlobLocked(ctx context.Context, pattern string) ([]remoteEntry, error) {
+	if !validRemoteGlobPattern(pattern) {
+		return nil, toolerr.Newf("path_invalid", "unsafe remote glob pattern %q", pattern)
+	}
+	script := "for __mcp_f in " + pattern + "; do if [ -e \"$__mcp_f\" ]; then if [ -d \"$__mcp_f\" ]; then printf 'd%s\\0' \"$__mcp_f\"; else printf 'f%s\\0' \"$__mcp_f\"; fi; fi; done"
+	var out, errBuf bytes.Buffer
+	code, timedOut, err := s.runRemoteLocked(ctx, script, nil, &out, &errBuf, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if timedOut {
+		return nil, toolerr.New("transfer_failed", "remote glob expansion timed out")
+	}
+	if code == nil || *code != 0 {
+		return nil, toolerr.WithDetails("transfer_failed", "remote glob expansion failed", map[string]any{"stderr": errBuf.String(), "exit_code": codeValue(code)})
+	}
+	var entries []remoteEntry
+	for _, rec := range bytes.Split(out.Bytes(), []byte{0}) {
+		if len(rec) < 2 {
+			continue
+		}
+		entries = append(entries, remoteEntry{kind: rec[0], path: string(rec[1:])})
+	}
+	return entries, nil
+}
+
+func validRemoteGlobPattern(p string) bool {
+	if p == "" {
+		return false
+	}
+	for _, r := range p {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case strings.ContainsRune("_-./*?[]~@+%:=,", r):
+		default:
+			return false
 		}
 	}
-	s.touch()
-	return DownloadResult{
-		RemotePath:    src,
-		Bytes:         size,
-		MatchedCount:  1,
-		Transfer:      used,
-		LocalPath:     outLocal,
-		ContentBase64: contentB64,
-		Archive:       nil,
-	}, nil
+	return true
 }
 
 func validateTransfer(v *string) error {
@@ -432,12 +700,10 @@ func (s *Session) streamUploadLocked(ctx context.Context, localPath string, inli
 	}
 
 	var stdin io.Reader
-	var f *os.File
 	if inline {
 		stdin = bytes.NewReader(inlineData)
 	} else {
-		var err error
-		f, err = os.Open(localPath)
+		f, err := os.Open(localPath)
 		if err != nil {
 			return toolerr.WithDetails("local_io_error", "open local path failed", map[string]any{"error": err.Error()})
 		}
@@ -526,7 +792,6 @@ func (s *Session) sftpUploadLocked(ctx context.Context, localPath string, inline
 		return err
 	}
 	lp := localPath
-	cleanup := func() {}
 	if inline {
 		f, err := os.CreateTemp("", "mica-upload-*")
 		if err != nil {
@@ -542,8 +807,7 @@ func (s *Session) sftpUploadLocked(ctx context.Context, localPath string, inline
 			_ = os.Remove(lp)
 			return toolerr.WithDetails("local_io_error", "close temp file failed", map[string]any{"error": err.Error()})
 		}
-		cleanup = func() { _ = os.Remove(lp) }
-		defer cleanup()
+		defer os.Remove(lp)
 	}
 	if err := checkSFTPPath(lp); err != nil {
 		return err
@@ -554,10 +818,7 @@ func (s *Session) sftpUploadLocked(ctx context.Context, localPath string, inline
 		modeVal, _ := strconv.ParseUint(mode, 8, 32)
 		batch.WriteString("chmod " + strconv.FormatUint(modeVal, 8) + " \"" + dest + "\"\n")
 	}
-	if err := s.runSFTPLocked(ctx, batch.String()); err != nil {
-		return err
-	}
-	return nil
+	return s.runSFTPLocked(ctx, batch.String())
 }
 
 func (s *Session) sftpDownloadLocked(ctx context.Context, src, localDest string) error {

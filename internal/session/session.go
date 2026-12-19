@@ -56,6 +56,7 @@ type Session struct {
 	env            map[string]string
 	isRoot         *bool
 	capabilities   Capabilities
+	sftpProbed     bool
 	maxOutputBytes int
 
 	shellMu sync.Mutex

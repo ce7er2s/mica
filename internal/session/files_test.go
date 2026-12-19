@@ -155,3 +155,142 @@ func TestDownloadInlineLimitAndErrors(t *testing.T) {
 		t.Fatal("expected invalid transfer error")
 	}
 }
+
+func TestUploadLocalGlobToRemoteDirectory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := fakeSSHSession(t, "stream")
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte("content-"+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remoteDir := filepath.Join(base, "remote", "dest")
+	res, err := s.Upload(ctx, UploadRequest{
+		RemotePath: remoteDir,
+		LocalPath:  strPtr(filepath.Join(srcDir, "*.txt")),
+		Transfer:   strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MatchedCount != 2 || res.RemotePath != remoteDir || res.Transfer != "stream" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+	for _, name := range []string{"a.txt", "b.txt"} {
+		got, err := os.ReadFile(filepath.Join(remoteDir, name))
+		if err != nil || string(got) != "content-"+name {
+			t.Fatalf("unexpected %s: %q err=%v", name, got, err)
+		}
+	}
+
+	// Multiple sources into an existing file must fail.
+	existing := filepath.Join(base, "existing-file")
+	if err := os.WriteFile(existing, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Upload(ctx, UploadRequest{
+		RemotePath: existing,
+		LocalPath:  strPtr(filepath.Join(srcDir, "*.txt")),
+		Transfer:   strPtr("stream"),
+	}); err == nil {
+		t.Fatal("expected destination_not_directory")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "destination_not_directory" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// No matches.
+	if _, err := s.Upload(ctx, UploadRequest{
+		RemotePath: remoteDir,
+		LocalPath:  strPtr(filepath.Join(srcDir, "*.none")),
+		Transfer:   strPtr("stream"),
+	}); err == nil {
+		t.Fatal("expected no_files_matched")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "no_files_matched" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestDownloadRemoteGlob(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := fakeSSHSession(t, "stream")
+	base := t.TempDir()
+	remoteDir := filepath.Join(base, "remote")
+	if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteDir, "one.log"), []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteDir, "two.log"), []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteDir, "skip.txt"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	localDir := filepath.Join(base, "local", "logs")
+	res, err := s.Download(ctx, DownloadRequest{
+		RemotePath: filepath.Join(remoteDir, "*.log"),
+		LocalPath:  &localDir,
+		Transfer:   strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MatchedCount != 2 || res.Bytes != 6 || res.LocalPath == nil || *res.LocalPath != localDir {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+	for name, want := range map[string]string{"one.log": "one", "two.log": "two"} {
+		got, err := os.ReadFile(filepath.Join(localDir, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("unexpected %s: %q err=%v", name, got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(localDir, "skip.txt")); !os.IsNotExist(err) {
+		t.Fatal("unexpected file from non-matching pattern")
+	}
+
+	// Single match copied into a local directory via trailing slash.
+	localSingleDir := filepath.Join(base, "single")
+	if err := os.MkdirAll(localSingleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err = s.Download(ctx, DownloadRequest{
+		RemotePath: filepath.Join(remoteDir, "one.log"),
+		LocalPath:  strPtr(localSingleDir),
+		Transfer:   strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.LocalPath == nil || *res.LocalPath != filepath.Join(localSingleDir, "one.log") {
+		t.Fatalf("unexpected single result: %#v", res)
+	}
+
+	// No match.
+	if _, err := s.Download(ctx, DownloadRequest{
+		RemotePath: filepath.Join(remoteDir, "*.none"),
+		LocalPath:  &localDir,
+		Transfer:   strPtr("stream"),
+	}); err == nil {
+		t.Fatal("expected no_files_matched")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "no_files_matched" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Multiple matches without local_path must fail with inline limit error.
+	if _, err := s.Download(ctx, DownloadRequest{
+		RemotePath: filepath.Join(remoteDir, "*.log"),
+		Transfer:   strPtr("stream"),
+	}); err == nil {
+		t.Fatal("expected inline_content_too_large")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "inline_content_too_large" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
