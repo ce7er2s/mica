@@ -3,11 +3,8 @@ package auth
 import (
 	"context"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -22,77 +19,84 @@ func TestCredentialsFromSecret(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected 2 credentials, got %#v", got)
 	}
-	if got[0].User != "admin" || got[0].AuthMethod != "password" || got[0].Password != "pw" || got[0].SudoPassword != "spw" {
+	if got[0].User != "admin" || got[0].AuthMethod != AuthMethodPassword || got[0].Password != "pw" || got[0].SudoPassword != "spw" {
 		t.Fatalf("unexpected first cred: %#v", got[0])
 	}
-	if got[1].User != "root" || got[1].AuthMethod != "publickey" || got[1].PrivateKey != "KEYDATA" {
+	if got[1].User != "root" || got[1].AuthMethod != AuthMethodPublicKey || got[1].PrivateKey != "KEYDATA" {
 		t.Fatalf("unexpected second cred: %#v", got[1])
 	}
 
-	single := credentialsFromSecret(map[string]any{"login": "solo", "password": "x"}, "static")
-	if len(single) != 1 || single[0].User != "solo" || single[0].Source != "static" {
+	single := credentialsFromSecret(map[string]any{"login": "solo", "password": "x"}, SourceStatic)
+	if len(single) != 1 || single[0].User != "solo" || single[0].Source != SourceStatic {
 		t.Fatalf("unexpected single cred: %#v", single)
 	}
 }
 
-func TestVaultCandidates(t *testing.T) {
-	var gotPath, gotToken string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotToken = r.Header.Get("X-Vault-Token")
-		if r.URL.Path != "/v1/secret/data/ssh/lab-1" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"data":{"data":{"credentials":[{"user":"admin","password":"pw","sudo_password":"sp"}]}}}`)
-	}))
-	defer srv.Close()
+type fakeProvider struct {
+	name       string
+	candidates []Credential
+	calls      *[]string
+}
 
-	chain := &Chain{
-		VaultAddr:   srv.URL,
-		VaultToken:  "tok",
-		VaultPrefix: "secret/ssh",
-		HTTPClient:  srv.Client(),
+func (p fakeProvider) Name() string { return p.name }
+
+func (p fakeProvider) Candidates(_ context.Context, alias string) []Credential {
+	if p.calls != nil {
+		*p.calls = append(*p.calls, alias)
 	}
-	creds := chain.Candidates(context.Background(), "lab-1")
-	if len(creds) != 1 || creds[0].Source != "vault" || creds[0].User != "admin" || creds[0].Password != "pw" || creds[0].SudoPassword != "sp" {
-		t.Fatalf("unexpected creds: %#v", creds)
+	out := make([]Credential, len(p.candidates))
+	copy(out, p.candidates)
+	return out
+}
+
+func TestChainUsesInjectedProviderOrder(t *testing.T) {
+	var calls []string
+	first := fakeProvider{
+		name:  "first",
+		calls: &calls,
+		candidates: []Credential{
+			{User: "one", AuthMethod: AuthMethodPassword, Password: "p1"},
+		},
 	}
-	if gotPath != "/v1/secret/data/ssh/lab-1" || gotToken != "tok" {
-		t.Fatalf("unexpected request path=%q token=%q", gotPath, gotToken)
+	second := fakeProvider{
+		name:  "second",
+		calls: &calls,
+		candidates: []Credential{
+			{Source: "explicit", User: "two", AuthMethod: AuthMethodPublicKey, PrivateKey: "KEY"},
+			{User: "three", AuthMethod: AuthMethodPassword, Password: "p3"},
+		},
 	}
-	if got := chain.Candidates(context.Background(), "missing"); len(got) != 0 {
-		t.Fatalf("expected none for missing alias, got %#v", got)
+	chain := NewChain(first, nil, second)
+
+	providers := chain.Providers()
+	if len(providers) != 2 || providers[0].Name() != "first" || providers[1].Name() != "second" {
+		t.Fatalf("unexpected providers: %#v", providers)
+	}
+	got := chain.Candidates(context.Background(), "lab-1")
+	if len(got) != 3 {
+		t.Fatalf("expected 3 candidates, got %#v", got)
+	}
+	if got[0].Source != "first" || got[0].User != "one" {
+		t.Fatalf("unexpected first candidate: %#v", got[0])
+	}
+	if got[1].Source != "explicit" || got[1].User != "two" {
+		t.Fatalf("explicit source should be preserved: %#v", got[1])
+	}
+	if got[2].Source != "second" || got[2].User != "three" {
+		t.Fatalf("unexpected last candidate: %#v", got[2])
+	}
+	if len(calls) != 2 || calls[0] != "lab-1" || calls[1] != "lab-1" {
+		t.Fatalf("unexpected provider calls: %#v", calls)
 	}
 }
 
-func TestStaticCandidates(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "auth.yaml")
-	content := `lab-1:
-  credentials:
-    - user: admin
-      password: pw
-      sudo_password: sp
-    - login: root
-      private_key: |
-        KEY
-lab-2:
-  user: solo
-  password: x
-`
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
+func TestNilChainCandidates(t *testing.T) {
+	var chain *Chain
+	if got := chain.Candidates(context.Background(), "lab-1"); got != nil {
+		t.Fatalf("expected nil candidates, got %#v", got)
 	}
-	chain := &Chain{StaticPath: path}
-	creds := chain.Candidates(context.Background(), "lab-1")
-	if len(creds) != 2 || creds[0].User != "admin" || creds[0].SudoPassword != "sp" || creds[1].User != "root" || creds[1].PrivateKey != "KEY\n" {
-		t.Fatalf("unexpected static creds: %#v", creds)
-	}
-	creds2 := chain.Candidates(context.Background(), "lab-2")
-	if len(creds2) != 1 || creds2[0].User != "solo" || creds2[0].Password != "x" {
-		t.Fatalf("unexpected single creds: %#v", creds2)
+	if got := NewChain().Candidates(context.Background(), "lab-1"); got != nil {
+		t.Fatalf("expected nil candidates for empty chain, got %#v", got)
 	}
 }
 
@@ -128,5 +132,4 @@ func TestAskpassMain(t *testing.T) {
 	if code := AskpassMain([]string{"mica-mcp", "Passphrase for key:"}); code == 0 {
 		t.Fatal("askpass must reject passphrase prompt")
 	}
-	_ = strings.TrimSpace
 }

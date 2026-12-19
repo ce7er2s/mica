@@ -21,15 +21,16 @@ import (
 )
 
 type ManagerConfig struct {
-	SSHBinary      string
-	SSHConfigPath  string
-	ExplicitConfig bool
-	RuntimeDir     string
-	IdleTTL        time.Duration
-	MaxOutputBytes int
-	ConnectTimeout time.Duration
-	AuthChain      *auth.Chain
-	AskpassPath    string
+	SSHBinary       string
+	SSHConfigPath   string
+	ExplicitConfig  bool
+	RuntimeDir      string
+	IdleTTL         time.Duration
+	MaxOutputBytes  int
+	ConnectTimeout  time.Duration
+	AuthChain       *auth.Chain
+	AuthChainLoader func(context.Context) (*auth.Chain, error)
+	AskpassPath     string
 }
 
 type ConnectOptions struct {
@@ -37,11 +38,12 @@ type ConnectOptions struct {
 }
 
 type Manager struct {
-	cfg         ManagerConfig
-	mu          sync.Mutex
-	sessions    map[string]*Session
-	authChain   *auth.Chain
-	askpassPath string
+	cfg             ManagerConfig
+	mu              sync.Mutex
+	sessions        map[string]*Session
+	authChain       *auth.Chain
+	authChainLoader func(context.Context) (*auth.Chain, error)
+	askpassPath     string
 }
 
 func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
@@ -65,7 +67,7 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 	}
 	chain := cfg.AuthChain
 	if chain == nil {
-		chain = auth.NewChainFromEnv()
+		chain = auth.NewChain()
 	}
 	askpass := cfg.AskpassPath
 	if askpass == "" {
@@ -74,10 +76,11 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 		}
 	}
 	m := &Manager{
-		cfg:         cfg,
-		sessions:    make(map[string]*Session),
-		authChain:   chain,
-		askpassPath: askpass,
+		cfg:             cfg,
+		sessions:        make(map[string]*Session),
+		authChain:       chain,
+		authChainLoader: cfg.AuthChainLoader,
+		askpassPath:     askpass,
 	}
 	go m.cleanupLoop(ctx)
 	return m, nil
@@ -130,8 +133,19 @@ type authAttempt struct {
 }
 
 func (m *Manager) Connect(ctx context.Context, profile targets.Profile, opts ConnectOptions) (*Session, error) {
-	creds := m.authChain.Candidates(ctx, profile.Alias)
-	attempts := []authAttempt{{source: "ssh_config"}}
+	chain := m.authChain
+	if m.authChainLoader != nil {
+		loaded, err := m.authChainLoader(ctx)
+		if err != nil {
+			return nil, toolerr.WithDetails("internal_error", "failed to load auth configuration", map[string]any{"error": err.Error()})
+		}
+		chain = loaded
+	}
+	creds := chain.Candidates(ctx, profile.Alias)
+	if len(creds) == 0 {
+		return nil, toolerr.New("auth_no_candidates", "no authentication candidates available")
+	}
+	attempts := make([]authAttempt, 0, len(creds))
 	for i := range creds {
 		c := creds[i]
 		attempts = append(attempts, authAttempt{source: c.Source, cred: &c})
@@ -197,7 +211,7 @@ func findSudoPassword(cred *auth.Credential, candidates []auth.Credential, user 
 		if cred.SudoPassword != "" {
 			return []byte(cred.SudoPassword)
 		}
-		if cred.AuthMethod == "password" && cred.Password != "" {
+		if cred.AuthMethod == auth.AuthMethodPassword && cred.Password != "" {
 			return []byte(cred.Password)
 		}
 	}
@@ -208,7 +222,7 @@ func findSudoPassword(cred *auth.Credential, candidates []auth.Credential, user 
 		if c.SudoPassword != "" {
 			return []byte(c.SudoPassword)
 		}
-		if c.AuthMethod == "password" && c.Password != "" {
+		if c.AuthMethod == auth.AuthMethodPassword && c.Password != "" {
 			return []byte(c.Password)
 		}
 	}
@@ -233,8 +247,7 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 	}()
 
 	user := profile.User
-	authSource := "ssh_config"
-	var sudoPassword []byte
+	authSource := auth.SourceSSHConfig
 
 	args := []string{}
 	if m.cfg.ExplicitConfig && m.cfg.SSHConfigPath != "" {
@@ -242,21 +255,24 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 	}
 	args = append(args, "-M", "-S", sock, "-N")
 
-	if attempt.cred == nil {
-		args = append(args, "-o", "BatchMode=yes")
-		sudoPassword = findSudoPassword(nil, allCreds, user)
-	} else {
-		cred := attempt.cred
-		authSource = cred.Source
+	cred := attempt.cred
+	if cred != nil {
+		if cred.Source != "" {
+			authSource = cred.Source
+		}
 		if cred.User != "" {
 			user = cred.User
 		}
-		sudoPassword = findSudoPassword(cred, allCreds, user)
+	}
+	sudoPassword := findSudoPassword(cred, allCreds, user)
+	if cred == nil || cred.AuthMethod == auth.AuthMethodSSHConfig {
+		args = append(args, "-o", "BatchMode=yes")
+	} else {
 		if cred.User != "" {
 			args = append(args, "-l", cred.User)
 		}
 		switch cred.AuthMethod {
-		case "publickey":
+		case auth.AuthMethodPublicKey:
 			keyPath := cred.PrivateKeyPath
 			if cred.PrivateKey != "" {
 				tmp, cleanup, err := writeTempSecret(m.cfg.RuntimeDir, "mica-key-*", []byte(cred.PrivateKey))
@@ -270,7 +286,7 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 				return nil, toolerr.New("auth_failed", "publickey credential has no key data or key path")
 			}
 			args = append(args, "-i", keyPath, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes")
-		case "password":
+		case auth.AuthMethodPassword:
 			if cred.Password == "" {
 				return nil, toolerr.New("auth_failed", "password credential is empty")
 			}

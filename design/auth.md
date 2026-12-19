@@ -20,17 +20,109 @@ in tool responses, logs, or process argv. Passwords are passed via pipe, fd or
 stdin. Static key data can be written to a `0600` temp file in the private
 runtime directory and removed after use.
 
+## Provider composition and dependency injection
+
+Credential lookup is split into three implementations of a small interface:
+
+```go
+type Provider interface {
+    Name() string
+    Candidates(ctx context.Context, alias string) []Credential
+}
+```
+
+- `SSHConfigProvider` (`ssh_config`) emits the single faithful OpenSSH
+  candidate. It adds no credential overrides and leaves config, keys, agent
+  and proxy behavior to `ssh`.
+- `VaultProvider` (`vault`) performs a KV v2 lookup. All settings are injected
+  through `VaultConfig`: address, token, KV v2 mount/path prefix and HTTP
+  client.
+- `StaticProvider` (`static`) reads plaintext credentials from an injected
+  YAML file path. A missing file yields no candidates.
+
+`auth.Chain` holds an ordered slice of injected providers and concatenates
+`Candidates` in that order. It has no implicit providers. `session.Manager`
+receives an `*auth.Chain` in `ManagerConfig.AuthChain`; it does not read
+`VAULT_*`, `MICA_AUTH_FILE`, config files or any other auth environment
+variables, and it does not decide provider order.
+
+The composition root is `cmd/mica-mcp/main.go` (`buildAuthChain`). It loads the
+runtime provider config (or builds the default config when no file exists),
+constructs the ordered providers and injects the chain into `session.Manager`.
+Unit tests inject fake providers, `httptest` Vault servers, temporary YAML
+fixtures and temporary runtime config files directly into the chain.
+
+## Runtime provider configuration
+
+Provider composition is configurable at runtime without rebuilding the binary.
+An auth config file lists providers in application order:
+
+```yaml
+providers:
+  - type: ssh_config
+  - type: vault
+    addr: http://127.0.0.1:8200
+    token_file: ~/.vault-token
+    prefix: secret/ssh
+    http_timeout: 5s
+  - type: static
+    file: ~/.remote_mcp/auth.yaml
+```
+
+The same structure can be written as JSON. Config parsing is strict: unknown
+top-level fields, unknown provider fields, unknown provider types and invalid
+per-provider settings fail fast during startup with an error naming the
+provider index and type. The order of the `providers` list is the provider
+order; omit an entry to disable that provider.
+
+Config file selection precedence:
+
+1. `-auth-config <path>` CLI flag.
+2. `MICA_AUTH_CONFIG` environment variable.
+3. Default path `~/.remote_mcp/auth-config.yaml`.
+
+The config is loaded at startup and reloaded for each new `ssh_connect`; edits
+to providers, settings or order take effect for new sessions without rebuilding
+or restarting the server. Existing sessions keep their credentials and
+provider chain until they are disconnected. The session manager receives a
+small loader callback from the composition root, so it still never reads env
+or config files itself.
+
+When the explicitly selected flag or environment path is missing or invalid,
+startup fails. If the default path does not exist, the server uses the built-in
+default chain (`ssh_config`, `vault` when `VAULT_ADDR` and a token are
+configured, then `static`). A missing default config file is not an error; an
+existing default config file with invalid content is.
+
+Provider settings:
+
+| Provider | Settings | Resolution / fallback |
+| --- | --- | --- |
+| `ssh_config` | none | Emits the faithful OpenSSH candidate. Any other setting is rejected. |
+| `vault` | `addr` | Omitted value falls back to `VAULT_ADDR`. Required; must be an `http(s)` URL. |
+| | `token` / `token_file` | Mutually exclusive. If neither is set, fall back to `VAULT_TOKEN`, then `~/.vault-token`. |
+| | `prefix` | Omitted value falls back to `VAULT_SSH_PREFIX`, then `secret/ssh`. Must include a KV mount. |
+| | `http_timeout` | Go duration string such as `5s`; default `5s`. Negative values are rejected. |
+| `static` | `file` | Omitted value falls back to `MICA_AUTH_FILE`, then `~/.remote_mcp/auth.yaml`. Missing files yield no candidates. |
+
+Explicit config values take precedence over environment fallbacks. `~/` paths
+in `file` and `token_file` are expanded against the home directory. Vault
+`token_file` read errors and empty token files fail startup for an explicitly
+configured Vault provider.
+
 ## Providers and order
 
-The intended chain starts with `ssh_config`, which is faithful OpenSSH
-behavior: config `User`, `IdentityFile`, `IdentitiesOnly`, ssh-agent,
-`ProxyJump`, `known_hosts`, `keyboard-interactive` and so on. The system `ssh`
-binary does the work.
+The built-in default chain (used when no runtime config file exists) starts
+with `ssh_config`, which is faithful OpenSSH behavior: config `User`,
+`IdentityFile`, `IdentitiesOnly`, ssh-agent, `ProxyJump`, `known_hosts`,
+`keyboard-interactive` and so on. The system `ssh` binary does the work.
 
 Next is an optional `vault` provider, a thin HashiCorp Vault KV v2 lookup. It
-is skipped silently when not configured or unavailable. Last is an optional
-`static` provider backed by a local file for lab stands and hardcoded
-credentials.
+is included by default when `VAULT_ADDR` and a token are configured, and is
+skipped silently when unavailable. Last is an optional `static` provider
+backed by a local file for lab stands and hardcoded credentials. A runtime auth
+config can reorder, disable or reconfigure any of these providers for the
+session.
 
 The exact fallback policy is still in `open-questions.md`. The proposed default
 is to try the faithful `ssh_config` attempt first and fall back to Vault or
@@ -39,12 +131,36 @@ static after failure, or earlier when explicitly requested through
 a different `user`, which allows retries across OS images with different
 default accounts.
 
+## Configuration ownership
+
+The composition root decides where configuration comes from; providers only
+receive resolved settings from the runtime auth config or environment fallback.
+
+- Native OpenSSH (`ssh_config`) uses `~/.ssh/config` (or the config passed via
+  `--config`). `Host`, `User`, `IdentityFile`, `ProxyJump`, `known_hosts` and
+  agent behavior stay in OpenSSH config. Native auth requires no entry in
+  `~/.remote_mcp/auth.yaml`.
+- Vault (`vault`) reads its resolved `addr`, `token`/`token_file`, `prefix` and
+  `http_timeout` from the runtime auth config, with `VAULT_ADDR`,
+  `VAULT_TOKEN`/`~/.vault-token` and `VAULT_SSH_PREFIX` as fallbacks when
+  fields are omitted. Secrets live in Vault KV v2 at `<prefix>/<alias>`. The
+  provider receives the resolved address, token, prefix and HTTP client through
+  `VaultConfig`.
+- Static (`static`) plaintext credentials are manually maintained in
+  `~/.remote_mcp/auth.yaml` (mode `0600`) or a configured/`MICA_AUTH_FILE`
+  path. The composition root resolves the path from the runtime auth config and
+  passes it to `StaticProvider`.
+
+If Vault is not configured or unreachable, its provider yields no candidates.
+A missing static file likewise yields no candidates.
+
 ## Vault provider
 
 Only Vault KV v2 is used, with no hard dependency on a heavy SDK. A small HTTP
-client is enough. Configuration comes from `VAULT_ADDR` and a token from the
-environment or Vault Agent, plus an optional `VAULT_NAMESPACE`. If the address
-or token is missing, or Vault is unreachable, the provider is skipped.
+client is enough. The provider is configured through injected `VaultConfig`
+values (`Addr`, `Token`, `Prefix`, `HTTPClient`); it does not read
+`VAULT_*` variables itself. `VAULT_NAMESPACE` is not implemented yet. If the
+address or token is missing, or Vault is unreachable, the provider is skipped.
 
 The path convention is `VAULT_SSH_PREFIX/<alias>`, where `VAULT_SSH_PREFIX`
 defaults to `secret/ssh`. Accepted secret shapes are flexible:
@@ -70,9 +186,11 @@ Vault auth methods are still an open question.
 
 ## Static provider
 
-The static file is `~/.remote_mcp/auth.yaml` with mode `0600` and the same
-credential shapes as Vault. A missing file is fine. It is the last fallback for
-isolated lab stands.
+The static file is `~/.remote_mcp/auth.yaml` (or `MICA_AUTH_FILE`) with mode
+`0600` and the same credential shapes as Vault. It is manually maintained and
+passed to `StaticProvider` as an injected path. A missing file is fine. It is
+the last fallback for isolated lab stands, and native `ssh_config` targets do
+not need an entry here.
 
 ## OpenSSH password fallback with askpass
 

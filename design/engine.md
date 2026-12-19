@@ -103,6 +103,26 @@ non-password prompts such as host-key confirmation it writes nothing and exits
 non-zero, so ssh aborts. It is used only for Vault or static password
 candidates, not for key-only attempts.
 
+## Credential provider wiring
+
+`internal/auth` defines a `Provider` interface (`Name` plus candidate
+resolution) with native `ssh_config`, Vault KV v2 and static-file
+implementations. An `auth.Chain` concatenates candidates from an explicitly
+injected ordered provider list; the session manager accepts it through
+`ManagerConfig.AuthChain` and neither reads auth environment variables nor
+hardcodes provider order.
+
+The composition root is `cmd/mica-mcp/main.go`. It loads the runtime auth
+provider config selected by `-auth-config`, `MICA_AUTH_CONFIG` or the default
+`~/.remote_mcp/auth-config.yaml`, constructs the configured ordered providers
+and injects the chain into the session manager. Provider settings not present
+in the config file fall back to `VAULT_ADDR`, `VAULT_TOKEN` or
+`~/.vault-token`, `VAULT_SSH_PREFIX`, and `MICA_AUTH_FILE` or
+`~/.remote_mcp/auth.yaml`. When no config file exists, the default order is
+`ssh_config`, then `vault` when configured, then `static`. Native targets need
+only `~/.ssh/config`; Vault secrets stay in Vault KV v2; static plaintext
+credentials are optional and local.
+
 ## Config parsing and effective config
 
 The parser reads `~/.ssh/config`, follows `Include` files, and collects concrete

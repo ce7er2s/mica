@@ -2,17 +2,19 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
+)
 
-	"gopkg.in/yaml.v3"
+const (
+	SourceSSHConfig = "ssh_config"
+	SourceVault     = "vault"
+	SourceStatic    = "static"
+)
+
+const (
+	AuthMethodSSHConfig = "ssh_config"
+	AuthMethodPublicKey = "publickey"
+	AuthMethodPassword  = "password"
 )
 
 type Credential struct {
@@ -25,136 +27,53 @@ type Credential struct {
 	SudoPassword   string
 }
 
+// Provider resolves authentication candidates for a target alias. Providers
+// are composed in an explicitly injected order; they are not responsible for
+// discovering configuration from the environment.
+type Provider interface {
+	Name() string
+	Candidates(ctx context.Context, alias string) []Credential
+}
+
 type Chain struct {
-	StaticPath  string
-	VaultAddr   string
-	VaultToken  string
-	VaultPrefix string
-	HTTPClient  *http.Client
+	providers []Provider
 }
 
-func NewChainFromEnv() *Chain {
-	staticPath := os.Getenv("MICA_AUTH_FILE")
-	if staticPath == "" {
-		home, err := os.UserHomeDir()
-		if err == nil && home != "" {
-			staticPath = filepath.Join(home, ".remote_mcp", "auth.yaml")
+func NewChain(providers ...Provider) *Chain {
+	filtered := make([]Provider, 0, len(providers))
+	for _, p := range providers {
+		if p != nil {
+			filtered = append(filtered, p)
 		}
 	}
-	token := os.Getenv("VAULT_TOKEN")
-	if token == "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if data, err := os.ReadFile(filepath.Join(home, ".vault-token")); err == nil {
-				token = strings.TrimSpace(string(data))
-			}
-		}
-	}
-	prefix := os.Getenv("VAULT_SSH_PREFIX")
-	if prefix == "" {
-		prefix = "secret/ssh"
-	}
-	return &Chain{
-		StaticPath:  staticPath,
-		VaultAddr:   strings.TrimRight(os.Getenv("VAULT_ADDR"), "/"),
-		VaultToken:  token,
-		VaultPrefix: prefix,
-		HTTPClient:  &http.Client{Timeout: 5 * time.Second},
-	}
+	return &Chain{providers: filtered}
 }
 
-// Candidates returns Vault candidates followed by static file candidates.
-// The ssh_config candidate is handled by the session manager.
-func (c *Chain) Candidates(ctx context.Context, alias string) []Credential {
-	var out []Credential
-	out = append(out, c.vaultCandidates(ctx, alias)...)
-	out = append(out, c.staticCandidates(alias)...)
+func (c *Chain) Providers() []Provider {
+	if c == nil {
+		return nil
+	}
+	out := make([]Provider, len(c.providers))
+	copy(out, c.providers)
 	return out
 }
 
-func (c *Chain) client() *http.Client {
-	if c.HTTPClient != nil {
-		return c.HTTPClient
-	}
-	return &http.Client{Timeout: 5 * time.Second}
-}
-
-func (c *Chain) vaultCandidates(ctx context.Context, alias string) []Credential {
-	if c == nil || c.VaultAddr == "" || c.VaultToken == "" {
+// Candidates returns all candidates from the injected providers in provider
+// order. Missing credential sources are filled from the provider name.
+func (c *Chain) Candidates(ctx context.Context, alias string) []Credential {
+	if c == nil {
 		return nil
 	}
-	mount, rest := splitVaultPrefix(c.VaultPrefix)
-	if mount == "" {
-		return nil
-	}
-	segs := []string{strings.TrimRight(c.VaultAddr, "/"), "v1", url.PathEscape(mount), "data"}
-	for _, part := range strings.Split(rest, "/") {
-		if part != "" {
-			segs = append(segs, url.PathEscape(part))
+	var out []Credential
+	for _, p := range c.providers {
+		for _, candidate := range p.Candidates(ctx, alias) {
+			if candidate.Source == "" {
+				candidate.Source = p.Name()
+			}
+			out = append(out, candidate)
 		}
 	}
-	segs = append(segs, url.PathEscape(alias))
-	u := strings.Join(segs, "/")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("X-Vault-Token", c.VaultToken)
-	resp, err := c.client().Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	var env struct {
-		Data struct {
-			Data map[string]any `json:"data"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-		return nil
-	}
-	return credentialsFromSecret(env.Data.Data, "vault")
-}
-
-func splitVaultPrefix(prefix string) (mount, rest string) {
-	p := strings.Trim(strings.TrimSpace(prefix), "/")
-	if p == "" {
-		return "", ""
-	}
-	mount, rest, ok := strings.Cut(p, "/")
-	if !ok {
-		return p, ""
-	}
-	return mount, rest
-}
-
-func (c *Chain) staticCandidates(alias string) []Credential {
-	if c == nil || c.StaticPath == "" {
-		return nil
-	}
-	data, err := os.ReadFile(c.StaticPath)
-	if err != nil {
-		return nil
-	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil
-	}
-	entry, ok := doc[alias]
-	if !ok {
-		return nil
-	}
-	switch v := entry.(type) {
-	case map[string]any:
-		return credentialsFromSecret(v, "static")
-	case []any:
-		return credentialsFromSecret(map[string]any{"credentials": v}, "static")
-	default:
-		return nil
-	}
+	return out
 }
 
 func credentialsFromSecret(secret map[string]any, source string) []Credential {
@@ -196,13 +115,13 @@ func credentialsFromSecret(secret map[string]any, source string) []Credential {
 		}
 		switch {
 		case key != "":
-			cred.AuthMethod = "publickey"
+			cred.AuthMethod = AuthMethodPublicKey
 			cred.PrivateKey = key
 		case keyPath != "":
-			cred.AuthMethod = "publickey"
+			cred.AuthMethod = AuthMethodPublicKey
 			cred.PrivateKeyPath = keyPath
 		case password != "":
-			cred.AuthMethod = "password"
+			cred.AuthMethod = AuthMethodPassword
 			cred.Password = password
 		default:
 			continue
