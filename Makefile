@@ -1,8 +1,9 @@
 GO ?= go
 PROTOC ?= protoc
 BIN := bin/mica-mcp
+COMPOSE_TESTENV := docker compose -f testenv/docker-compose.yml
 
-.PHONY: build test vet fmt generate clean run
+.PHONY: build test vet fmt generate clean run testenv-up testenv-down testenv-smoke
 
 build:
 	$(GO) build -o $(BIN) ./cmd/mica-mcp
@@ -26,3 +27,13 @@ run:
 
 clean:
 	rm -rf bin
+
+testenv-up:
+	$(COMPOSE_TESTENV) up -d --build --wait
+
+testenv-down:
+	$(COMPOSE_TESTENV) down -v --remove-orphans
+	-rm -rf testenv/.runtime
+
+testenv-smoke: testenv-up
+	$(COMPOSE_TESTENV) exec -T client python3 /workspace/testenv/smoke/smoke.py

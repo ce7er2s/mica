@@ -1,0 +1,140 @@
+# mica-mcp test environment ssh config.
+# Copied at runtime to /runtime/ssh_config by gen-runtime.sh.
+# All IdentityFile and UserKnownHostsFile paths refer to the client container.
+
+Host lab-debian
+    # @mcp allow tags=lab,debian,proxy desc="Debian via bastion, key auth, SFTP + tar/gzip/zstd" transfer=auto
+    HostName debian-target
+    User keyuser
+    ProxyJump bastion
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host rocky-strict
+    # @mcp allow tags=rocky,proxy,strict desc="Rocky via bastion, strict host key verification" transfer=auto
+    HostName rocky-target
+    User keyuser
+    ProxyJump bastion
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /runtime/known_hosts
+    LogLevel ERROR
+
+Host lab-alpine
+    # @mcp allow tags=lab,alpine,direct desc="Alpine direct, key auth, SFTP" transfer=auto
+    HostName alpine-target
+    User keyuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host alpine-strict
+    # @mcp allow tags=alpine,strict desc="Alpine direct, strict host key verification" transfer=auto
+    HostName alpine-target
+    User keyuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /runtime/known_hosts
+    LogLevel ERROR
+
+Host lab-mismatch
+    # @mcp allow tags=lab,hostkey desc="Known hosts mismatch scenario" transfer=auto
+    HostName alpine-target
+    User keyuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /runtime/known_hosts_mismatch
+    LogLevel ERROR
+
+Host lab-static
+    # @mcp allow tags=lab,static,auth desc="Password fallback via static auth.yaml and askpass" transfer=auto
+    HostName alpine-target
+    User ghost
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-vault
+    # @mcp allow tags=lab,vault,auth desc="Password fallback via Vault KV v2 mock and askpass" transfer=auto
+    HostName alpine-target
+    User ghost
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-badsudo
+    # @mcp allow tags=lab,sudo desc="Password login with a wrong sudo_password override" transfer=auto
+    HostName alpine-target
+    User ghost
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-plain
+    # @mcp allow tags=lab,sudo desc="Key auth user without any sudo credentials configured" transfer=auto
+    HostName alpine-target
+    User plainuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-nopass
+    # @mcp allow tags=lab,sudo desc="Key auth user with NOPASSWD sudo" transfer=auto
+    HostName alpine-target
+    User nopass
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-tty
+    # @mcp allow tags=lab,sudo desc="Key auth user with sudo requiretty" transfer=auto
+    HostName alpine-target
+    User ttyuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host lab-dropbear
+    # @mcp allow tags=lab,bmc,dropbear desc="BMC-like dropbear: no SFTP, no tar, transfer=stream" transfer=stream
+    HostName dropbear-target
+    User root
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host hidden-target
+    HostName alpine-target
+    User keyuser
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+
+Host bastion
+    HostName bastion
+    User jump
+    IdentityFile /runtime/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR

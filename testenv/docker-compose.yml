@@ -1,0 +1,201 @@
+name: mica-testenv
+
+x-runtime-ro: &runtime-ro
+  type: volume
+  source: runtime-data
+  target: /runtime
+  read_only: true
+
+x-sshd-health: &sshd-health
+  test: ["CMD-SHELL", "test -s /run/sshd.pid && kill -0 \"$$(cat /run/sshd.pid)\""]
+  interval: 1s
+  timeout: 2s
+  retries: 30
+  start_period: 1s
+
+x-common-target-env: &common-target-env
+  TARGET_USERS: "keyuser pwuser vaultuser plainuser nopass ttyuser"
+  AUTHORIZED_USERS: "keyuser plainuser nopass ttyuser root"
+
+services:
+  init:
+    build:
+      context: .
+      dockerfile: init.Dockerfile
+    image: mica-testenv-init
+    network_mode: none
+    volumes:
+      - runtime-data:/runtime
+    restart: "no"
+
+  vault-mock:
+    image: python:3.12.16-slim-bookworm
+    command: ["python3", "/opt/vault/mock_vault.py"]
+    volumes:
+      - ./vault/mock_vault.py:/opt/vault/mock_vault.py:ro
+      - *runtime-ro
+    networks:
+      - client-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8200/v1/sys/health', timeout=2).read()"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 1s
+    restart: "no"
+
+  bastion:
+    build:
+      context: .
+      dockerfile: bastion.Dockerfile
+    image: mica-testenv-bastion
+    hostname: bastion
+    environment:
+      TARGET_ROLE: bastion
+      TARGET_FAMILY: alpine
+      HOSTKEY_NAME: bastion
+      TARGET_USERS: jump
+      AUTHORIZED_USERS: jump
+      SSHD_PASSWORD_AUTH: "no"
+    volumes:
+      - *runtime-ro
+    networks:
+      - client-net
+      - target-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck: *sshd-health
+    restart: "no"
+
+  debian-target:
+    build:
+      context: .
+      dockerfile: debian.Dockerfile
+    image: mica-testenv-debian
+    hostname: debian-target
+    environment:
+      <<: *common-target-env
+      TARGET_ROLE: debian
+      TARGET_FAMILY: debian
+      HOSTKEY_NAME: debian
+    volumes:
+      - *runtime-ro
+    networks:
+      - target-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck: *sshd-health
+    restart: "no"
+
+  alpine-target:
+    build:
+      context: .
+      dockerfile: alpine.Dockerfile
+    image: mica-testenv-alpine
+    hostname: alpine-target
+    environment:
+      <<: *common-target-env
+      TARGET_ROLE: alpine
+      TARGET_FAMILY: alpine
+      HOSTKEY_NAME: alpine
+    volumes:
+      - *runtime-ro
+    networks:
+      - client-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck: *sshd-health
+    restart: "no"
+
+  rocky-target:
+    build:
+      context: .
+      dockerfile: rocky.Dockerfile
+    image: mica-testenv-rocky
+    hostname: rocky-target
+    environment:
+      <<: *common-target-env
+      TARGET_ROLE: rocky
+      TARGET_FAMILY: rocky
+      HOSTKEY_NAME: rocky
+    volumes:
+      - *runtime-ro
+    networks:
+      - target-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck: *sshd-health
+    restart: "no"
+
+  dropbear-target:
+    build:
+      context: .
+      dockerfile: dropbear.Dockerfile
+    image: mica-testenv-dropbear
+    hostname: dropbear-target
+    volumes:
+      - *runtime-ro
+    networks:
+      - client-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/dropbear.pid && kill -0 \"$$(cat /run/dropbear.pid)\""]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+    restart: "no"
+
+  client:
+    build:
+      context: ..
+      dockerfile: testenv/client.Dockerfile
+    image: mica-testenv-client
+    hostname: client
+    volumes:
+      - *runtime-ro
+      - ..:/workspace:ro
+    networks:
+      - client-net
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      vault-mock:
+        condition: service_healthy
+      bastion:
+        condition: service_healthy
+      alpine-target:
+        condition: service_healthy
+      debian-target:
+        condition: service_healthy
+      rocky-target:
+        condition: service_healthy
+      dropbear-target:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -x /usr/local/bin/mica-mcp && command -v ssh >/dev/null && command -v sftp >/dev/null && command -v tar >/dev/null && command -v gzip >/dev/null && command -v zstd >/dev/null && python3 --version >/dev/null"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+    command: ["sleep", "infinity"]
+    restart: "no"
+
+networks:
+  client-net:
+    driver: bridge
+  target-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  runtime-data:
