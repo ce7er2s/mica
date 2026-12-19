@@ -1,0 +1,308 @@
+package mcpapi
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/ce7er2s/mica/internal/session"
+	"github.com/ce7er2s/mica/internal/targets"
+	"github.com/ce7er2s/mica/internal/toolerr"
+)
+
+const serverInstructions = `Tools for SSH targets exposed from ~/.ssh/config. Start with ssh_list_targets.
+ssh_connect returns session_id; pass it to ssh_exec and file tools. Exec keeps
+cwd and exported environment inside the session. Use ssh_shell_open only for
+interactive programs; it returns a separate shell_id used only by shell tools.
+File transfer chooses SFTP or shell stream automatically. Use handle_sudo only
+when a command needs sudo and credentials are available. Never put secrets in
+tool arguments.`
+
+type API struct {
+	catalog *targets.Catalog
+	manager *session.Manager
+}
+
+func New(catalog *targets.Catalog, manager *session.Manager) *mcp.Server {
+	api := &API{catalog: catalog, manager: manager}
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "mica", Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: serverInstructions},
+	)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_list_targets",
+		Description: "List SSH targets exposed from ~/.ssh/config with allowlist metadata and effective connection info.",
+	}, api.listTargets)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_connect",
+		Description: "Connect to an exposed target and return a session_id for exec and file operations.",
+	}, api.connect)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_disconnect",
+		Description: "Close a session, its SSH transport and child resources.",
+	}, api.disconnect)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_session_info",
+		Description: "Show session state, cwd, capabilities and shell handles.",
+	}, api.sessionInfo)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_exec",
+		Description: "Run a non-interactive command over a session exec channel. Preserves cwd and exported environment across calls.",
+	}, api.exec)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "ssh_list_sessions",
+		Description: "List active sessions for debugging.",
+	}, api.listSessions)
+
+	return server
+}
+
+type SshListTargetsInput struct {
+	Tag *string `json:"tag,omitempty" jsonschema:"optional exact tag filter"`
+}
+
+type SshListTargetsOutput struct {
+	Targets []targets.Profile `json:"targets"`
+}
+
+func (a *API) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in SshListTargetsInput) (*mcp.CallToolResult, any, error) {
+	tag := ""
+	if in.Tag != nil {
+		tag = *in.Tag
+	}
+	profiles, err := a.catalog.List(ctx, tag)
+	if err != nil {
+		return errorResult(err)
+	}
+	if profiles == nil {
+		profiles = []targets.Profile{}
+	}
+	return okResult(SshListTargetsOutput{Targets: profiles})
+}
+
+type SshConnectInput struct {
+	Alias         string  `json:"alias" jsonschema:"target alias from ssh_list_targets"`
+	PreferredAuth *string `json:"preferred_auth,omitempty" jsonschema:"optional preferred auth source: ssh_config, vault or static"`
+}
+
+type SshConnectOutput struct {
+	SessionID           string   `json:"session_id"`
+	Alias               string   `json:"alias"`
+	User                string   `json:"user"`
+	AuthSource          string   `json:"auth_source"`
+	HostKeyVerification string   `json:"host_key_verification"`
+	Warnings            []string `json:"warnings"`
+}
+
+func (a *API) connect(ctx context.Context, _ *mcp.CallToolRequest, in SshConnectInput) (*mcp.CallToolResult, any, error) {
+	if in.PreferredAuth != nil && *in.PreferredAuth != "" {
+		switch *in.PreferredAuth {
+		case "ssh_config":
+		case "vault", "static":
+			return errorResult(toolerr.New("auth_no_candidates", "only ssh_config authentication is available in this build"))
+		default:
+			return errorResult(toolerr.Newf("invalid_argument", "unknown preferred_auth %q", *in.PreferredAuth))
+		}
+	}
+	profile, err := a.catalog.Lookup(ctx, in.Alias)
+	if err != nil {
+		return errorResult(err)
+	}
+	s, err := a.manager.Connect(ctx, profile)
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(SshConnectOutput{
+		SessionID:           s.ID(),
+		Alias:               s.Alias(),
+		User:                s.User(),
+		AuthSource:          s.AuthSource(),
+		HostKeyVerification: profile.HostKeyVerification,
+		Warnings:            nonNilStrings(profile.Warnings),
+	})
+}
+
+type SessionIDInput struct {
+	SessionID string `json:"session_id" jsonschema:"opaque session UUID"`
+}
+
+type SshDisconnectOutput struct {
+	Closed       bool   `json:"closed"`
+	ClosedShells uint32 `json:"closed_shells"`
+}
+
+func (a *API) disconnect(_ context.Context, _ *mcp.CallToolRequest, in SessionIDInput) (*mcp.CallToolResult, any, error) {
+	if in.SessionID == "" {
+		return errorResult(toolerr.New("session_not_found", "session_id is required"))
+	}
+	n, err := a.manager.Disconnect(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(SshDisconnectOutput{Closed: true, ClosedShells: uint32(n)})
+}
+
+type ShellSummary struct {
+	ShellID string `json:"shell_id"`
+	Cols    uint32 `json:"cols"`
+	Rows    uint32 `json:"rows"`
+	Closed  bool   `json:"closed"`
+}
+
+type SshSessionInfoOutput struct {
+	SessionID           string               `json:"session_id"`
+	Alias               string               `json:"alias"`
+	User                string               `json:"user"`
+	AuthSource          string               `json:"auth_source"`
+	IsRoot              *bool                `json:"is_root"`
+	Cwd                 *string              `json:"cwd"`
+	Alive               bool                 `json:"alive"`
+	CreatedAt           time.Time            `json:"created_at"`
+	LastActivityAt      time.Time            `json:"last_activity_at"`
+	IdleTTLSec          uint32               `json:"idle_ttl_sec"`
+	HostKeyVerification string               `json:"host_key_verification"`
+	Warnings            []string             `json:"warnings"`
+	Shells              []ShellSummary       `json:"shells"`
+	Capabilities        session.Capabilities `json:"capabilities"`
+}
+
+func (a *API) sessionInfo(_ context.Context, _ *mcp.CallToolRequest, in SessionIDInput) (*mcp.CallToolResult, any, error) {
+	s, err := a.manager.Get(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	p := s.Profile()
+	shells := []ShellSummary{}
+	return okResult(SshSessionInfoOutput{
+		SessionID:           s.ID(),
+		Alias:               s.Alias(),
+		User:                s.User(),
+		AuthSource:          s.AuthSource(),
+		IsRoot:              s.IsRoot(),
+		Cwd:                 s.Cwd(),
+		Alive:               s.Alive(),
+		CreatedAt:           s.CreatedAt(),
+		LastActivityAt:      s.LastActivityAt(),
+		IdleTTLSec:          uint32(a.manager.IdleTTL().Seconds()),
+		HostKeyVerification: p.HostKeyVerification,
+		Warnings:            nonNilStrings(p.Warnings),
+		Shells:              shells,
+		Capabilities:        s.Capabilities(),
+	})
+}
+
+type SshExecInput struct {
+	SessionID      string            `json:"session_id" jsonschema:"opaque session UUID"`
+	Command        string            `json:"command" jsonschema:"shell command to execute"`
+	Cwd            *string           `json:"cwd,omitempty" jsonschema:"optional starting directory"`
+	Env            map[string]string `json:"env,omitempty" jsonschema:"environment variables to merge into the session"`
+	Stdin          *string           `json:"stdin,omitempty" jsonschema:"UTF-8 text for command stdin"`
+	StdinBase64    *string           `json:"stdin_base64,omitempty" jsonschema:"base64 bytes for command stdin"`
+	TimeoutSec     *uint32           `json:"timeout_sec,omitempty" jsonschema:"command timeout in seconds, default 30"`
+	HandleSudo     *bool             `json:"handle_sudo,omitempty" jsonschema:"use stored sudo password if needed"`
+	MaxOutputBytes *uint64           `json:"max_output_bytes,omitempty" jsonschema:"per-stream output limit in bytes"`
+}
+
+func (a *API) exec(ctx context.Context, _ *mcp.CallToolRequest, in SshExecInput) (*mcp.CallToolResult, any, error) {
+	if in.Stdin != nil && in.StdinBase64 != nil {
+		return errorResult(toolerr.New("unsupported_argument_combination", "stdin and stdin_base64 are mutually exclusive"))
+	}
+	var stdin []byte
+	if in.Stdin != nil {
+		stdin = []byte(*in.Stdin)
+	} else if in.StdinBase64 != nil {
+		decoded, err := base64.StdEncoding.DecodeString(*in.StdinBase64)
+		if err != nil {
+			return errorResult(toolerr.Newf("invalid_argument", "invalid stdin_base64: %v", err))
+		}
+		stdin = decoded
+	}
+	handleSudo := in.HandleSudo != nil && *in.HandleSudo
+	if handleSudo && len(stdin) > 0 {
+		return errorResult(toolerr.New("unsupported_argument_combination", "handle_sudo with non-empty stdin is not supported"))
+	}
+	var timeout time.Duration
+	if in.TimeoutSec != nil && *in.TimeoutSec > 0 {
+		timeout = time.Duration(*in.TimeoutSec) * time.Second
+	}
+	maxOutput := 0
+	if in.MaxOutputBytes != nil && *in.MaxOutputBytes > 0 {
+		const maxInt = int(^uint(0) >> 1)
+		if *in.MaxOutputBytes > uint64(maxInt) {
+			maxOutput = maxInt
+		} else {
+			maxOutput = int(*in.MaxOutputBytes)
+		}
+	}
+	s, err := a.manager.Get(in.SessionID)
+	if err != nil {
+		return errorResult(err)
+	}
+	res, err := s.Exec(ctx, session.ExecRequest{
+		Command:        in.Command,
+		Cwd:            in.Cwd,
+		Env:            in.Env,
+		Stdin:          stdin,
+		Timeout:        timeout,
+		HandleSudo:     handleSudo,
+		MaxOutputBytes: maxOutput,
+	})
+	if err != nil {
+		return errorResult(err)
+	}
+	return okResult(res)
+}
+
+type SshListSessionsInput struct{}
+
+type SshListSessionsOutput struct {
+	Sessions []session.SessionSummary `json:"sessions"`
+}
+
+func (a *API) listSessions(_ context.Context, _ *mcp.CallToolRequest, _ SshListSessionsInput) (*mcp.CallToolResult, any, error) {
+	list := a.manager.List()
+	if list == nil {
+		list = []session.SessionSummary{}
+	}
+	return okResult(SshListSessionsOutput{Sessions: list})
+}
+
+func okResult(v any) (*mcp.CallToolResult, any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return errorResult(toolerr.Newf("internal_error", "marshal result: %v", err))
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+	}, nil, nil
+}
+
+type errorEnvelope struct {
+	Error *toolerr.Error `json:"error"`
+}
+
+func errorResult(err error) (*mcp.CallToolResult, any, error) {
+	te, ok := toolerr.As(err)
+	if !ok || te == nil {
+		te = toolerr.New("internal_error", err.Error())
+	}
+	if te.Details == nil {
+		te.Details = map[string]any{}
+	}
+	b, _ := json.Marshal(errorEnvelope{Error: te})
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
+	}, nil, nil
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return append([]string(nil), in...)
+}
