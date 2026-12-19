@@ -1,0 +1,413 @@
+package session
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ce7er2s/mica/internal/toolerr"
+)
+
+type ExecRequest struct {
+	Command        string
+	Cwd            *string
+	Env            map[string]string
+	Stdin          []byte
+	Timeout        time.Duration
+	HandleSudo     bool
+	MaxOutputBytes int
+}
+
+type ExecResult struct {
+	ExitCode        *int32  `json:"exit_code"`
+	Stdout          string  `json:"stdout"`
+	Stderr          string  `json:"stderr"`
+	StdoutTruncated bool    `json:"stdout_truncated"`
+	StderrTruncated bool    `json:"stderr_truncated"`
+	Cwd             *string `json:"cwd"`
+	StatePersisted  bool    `json:"state_persisted"`
+	TimedOut        bool    `json:"timed_out"`
+	DurationMS      int64   `json:"duration_ms"`
+	SudoMode        string  `json:"sudo_mode"`
+}
+
+func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.Alive() {
+		return ExecResult{}, toolerr.New("session_dead", "session transport is no longer alive")
+	}
+	s.touch()
+
+	if req.HandleSudo {
+		return ExecResult{}, toolerr.New("sudo_credentials_unavailable", "sudo password is not configured for this session")
+	}
+	if req.Timeout <= 0 {
+		req.Timeout = 30 * time.Second
+	}
+	maxOut := req.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = s.maxOutputBytes
+	}
+	if maxOut <= 0 {
+		maxOut = 1 << 20
+	}
+
+	if req.Env != nil {
+		for k := range req.Env {
+			if !validEnvKey(k) {
+				return ExecResult{}, toolerr.Newf("invalid_argument", "invalid environment variable name %q", k)
+			}
+		}
+	}
+
+	startCwd := s.cwd
+	if req.Cwd != nil && *req.Cwd != "" {
+		startCwd = *req.Cwd
+	}
+	mergedEnv := make(map[string]string, len(s.env)+len(req.Env))
+	for k, v := range s.env {
+		mergedEnv[k] = v
+	}
+	for k, v := range req.Env {
+		mergedEnv[k] = v
+	}
+	if req.Env != nil {
+		s.env = cloneEnv(mergedEnv)
+	}
+
+	token, err := randomToken()
+	if err != nil {
+		return ExecResult{}, toolerr.Newf("internal_error", "generate marker: %v", err)
+	}
+	script := buildExecScript(startCwd, mergedEnv, req.Command, token)
+	remoteCmd := "sh -c " + shellQuote(script)
+	args := s.sshArgs("-S", s.controlPath, "-o", "BatchMode=yes", s.alias, remoteCmd)
+
+	cmd := exec.Command(s.sshBinary, args...)
+	if req.Stdin != nil {
+		cmd.Stdin = bytes.NewReader(req.Stdin)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	headLimit := maxOut + (1 << 20)
+	stdoutCol := newOutputCollector(headLimit, 1<<20)
+	stderrCol := newOutputCollector(maxOut, 0)
+	cmd.Stdout = stdoutCol
+	cmd.Stderr = stderrCol
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return ExecResult{}, toolerr.WithDetails("exec_failed", "failed to start ssh", map[string]any{"error": err.Error()})
+	}
+
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+
+	timer := time.NewTimer(req.Timeout)
+	defer timer.Stop()
+	var waitErr error
+	timedOut := false
+	canceled := false
+
+	select {
+	case waitErr = <-waitCh:
+	case <-timer.C:
+		timedOut = true
+		killProcessGroup(cmd)
+		waitErr = <-waitCh
+	case <-ctx.Done():
+		canceled = true
+		killProcessGroup(cmd)
+		waitErr = <-waitCh
+	}
+
+	res := ExecResult{
+		StdoutTruncated: false,
+		StderrTruncated: false,
+		TimedOut:        timedOut,
+		DurationMS:      time.Since(start).Milliseconds(),
+		SudoMode:        "none",
+	}
+
+	stdoutHead := stdoutCol.HeadBytes()
+	stdoutTail := stdoutCol.TailBytes()
+	outputFull, meta, hadTrailer := extractTrailer(stdoutHead, stdoutTail, req.Command, token)
+	if len(outputFull) > maxOut {
+		outputFull = outputFull[:maxOut]
+		res.StdoutTruncated = true
+	} else if !hadTrailer && stdoutCol.Total() > int64(maxOut) {
+		res.StdoutTruncated = true
+	}
+	res.Stdout = string(outputFull)
+
+	stderrHead := stderrCol.HeadBytes()
+	if len(stderrHead) > maxOut {
+		stderrHead = stderrHead[:maxOut]
+		res.StderrTruncated = true
+	} else if stderrCol.Total() > int64(maxOut) {
+		res.StderrTruncated = true
+	}
+	res.Stderr = string(stderrHead)
+
+	if hadTrailer {
+		res.StatePersisted = true
+		if meta.cwd != "" {
+			s.cwd = meta.cwd
+		}
+		if meta.env != nil {
+			s.env = meta.env
+		}
+	}
+
+	if canceled {
+		return ExecResult{}, ctx.Err()
+	}
+	if timedOut {
+		res.ExitCode = nil
+	} else {
+		code := int32(0)
+		if waitErr != nil {
+			var ee *exec.ExitError
+			if errors.As(waitErr, &ee) {
+				code = int32(ee.ExitCode())
+			} else {
+				return ExecResult{}, toolerr.WithDetails("exec_failed", "ssh command failed", map[string]any{"error": waitErr.Error()})
+			}
+		}
+		res.ExitCode = &code
+	}
+	cwd := s.cwd
+	if cwd != "" {
+		v := cwd
+		res.Cwd = &v
+	}
+	s.touch()
+	return res, nil
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	_ = cmd.Process.Kill()
+}
+
+func cloneEnv(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func validEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if i == 0 {
+			if !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+				return false
+			}
+			continue
+		}
+		if !(c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func randomToken() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func buildExecScript(cwd string, env map[string]string, command, token string) string {
+	var b strings.Builder
+	if cwd != "" {
+		fmt.Fprintf(&b, "cd -- %s || exit 99\n", shellQuote(cwd))
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := env[k]
+		if strings.ContainsRune(v, '\x00') {
+			continue
+		}
+		fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
+	}
+	fmt.Fprintf(&b, "eval %s\n", shellQuote(command))
+	b.WriteString("__mcp_rc=$?\n")
+	fmt.Fprintf(&b, "printf '%%s\\n' %s\n", shellQuote("__MCP_BEGIN_"+token+"__"))
+	b.WriteString("pwd\n")
+	b.WriteString("if env -0 >/dev/null 2>&1; then\n")
+	b.WriteString("  printf 'ENV0\\n'\n")
+	b.WriteString("  env -0\n")
+	b.WriteString("else\n")
+	b.WriteString("  printf 'ENV1\\n'\n")
+	b.WriteString("  env\n")
+	b.WriteString("fi\n")
+	fmt.Fprintf(&b, "printf '\\n%%s\\n' %s\n", shellQuote("__MCP_END_"+token+"__"))
+	b.WriteString("exit $__mcp_rc\n")
+	return b.String()
+}
+
+type trailerMeta struct {
+	cwd string
+	env map[string]string
+}
+
+func extractTrailer(head, tail []byte, _ string, token string) (out []byte, meta trailerMeta, ok bool) {
+	beginLine := []byte("__MCP_BEGIN_" + token + "__\n")
+	endMarker := []byte("__MCP_END_" + token + "__")
+
+	parseFrom := func(data []byte, output []byte) ([]byte, trailerMeta, bool) {
+		bi := bytes.Index(data, beginLine)
+		if bi < 0 {
+			return output, trailerMeta{}, false
+		}
+		rest := data[bi+len(beginLine):]
+		ei := bytes.Index(rest, endMarker)
+		if ei < 0 {
+			return output, trailerMeta{}, false
+		}
+		trailer := rest[:ei]
+		return output, parseMetaTrailer(trailer), true
+	}
+
+	if bi := bytes.Index(head, beginLine); bi >= 0 {
+		if outFull, meta, found := parseFrom(head, head[:bi]); found {
+			return append([]byte(nil), outFull...), meta, true
+		}
+	}
+	if len(tail) > 0 {
+		if _, meta, found := parseFrom(tail, head); found {
+			return append([]byte(nil), head...), meta, true
+		}
+	}
+	return append([]byte(nil), head...), trailerMeta{}, false
+}
+
+func parseMetaTrailer(trailer []byte) trailerMeta {
+	var meta trailerMeta
+	nl := bytes.IndexByte(trailer, '\n')
+	if nl < 0 {
+		return meta
+	}
+	meta.cwd = string(trailer[:nl])
+	rest := trailer[nl+1:]
+	if bytes.HasPrefix(rest, []byte("ENV0\n")) {
+		rest = rest[len("ENV0\n"):]
+		meta.env = map[string]string{}
+		for _, rec := range bytes.Split(rest, []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			k, v, ok := strings.Cut(string(rec), "=")
+			if !ok || !validEnvKey(k) || skipEnvKey(k) {
+				continue
+			}
+			if strings.ContainsRune(v, '\x00') {
+				continue
+			}
+			meta.env[k] = v
+		}
+		return meta
+	}
+	if bytes.HasPrefix(rest, []byte("ENV1\n")) {
+		rest = rest[len("ENV1\n"):]
+		meta.env = map[string]string{}
+		for _, line := range strings.Split(string(rest), "\n") {
+			if line == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok || !validEnvKey(k) || skipEnvKey(k) {
+				continue
+			}
+			meta.env[k] = v
+		}
+	}
+	return meta
+}
+
+func skipEnvKey(k string) bool {
+	switch k {
+	case "PWD", "OLDPWD", "SHLVL", "_":
+		return true
+	}
+	return strings.HasPrefix(k, "SSH_")
+}
+
+type outputCollector struct {
+	mu        sync.Mutex
+	head      bytes.Buffer
+	headLimit int
+	tail      []byte
+	tailLimit int
+	total     int64
+}
+
+func newOutputCollector(headLimit, tailLimit int) *outputCollector {
+	return &outputCollector{headLimit: headLimit, tailLimit: tailLimit}
+}
+
+func (c *outputCollector) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.total += int64(len(p))
+	if c.head.Len() < c.headLimit {
+		need := c.headLimit - c.head.Len()
+		if need > len(p) {
+			need = len(p)
+		}
+		_, _ = c.head.Write(p[:need])
+	}
+	if c.tailLimit > 0 && len(p) > 0 {
+		c.tail = append(c.tail, p...)
+		if len(c.tail) > c.tailLimit {
+			tail := make([]byte, c.tailLimit)
+			copy(tail, c.tail[len(c.tail)-c.tailLimit:])
+			c.tail = tail
+		}
+	}
+	return len(p), nil
+}
+
+func (c *outputCollector) Total() int64 { return c.total }
+
+func (c *outputCollector) HeadBytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.head.Bytes()...)
+}
+
+func (c *outputCollector) TailBytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]byte(nil), c.tail...)
+}
