@@ -1,0 +1,8 @@
+providers:
+  - type: ssh_config
+  - type: vault
+    addr: http://vault-mock:8200
+    token_file: /runtime/vault_token
+    prefix: secret/ssh
+  - type: static
+    file: /runtime/auth.yaml

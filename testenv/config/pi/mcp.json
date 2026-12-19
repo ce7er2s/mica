@@ -1,0 +1,19 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "mica": {
+      "command": "/usr/local/bin/mica-mcp",
+      "args": [
+        "-config",
+        "/runtime/ssh_config",
+        "-auth-config",
+        "/etc/mica/auth-config.yaml",
+        "-runtime-dir",
+        "/tmp/mica-run"
+      ],
+      "description": "SSH targets exposed by mica-mcp: list targets, connect sessions, exec commands, interactive shells and file transfers.",
+      "exposure": "direct",
+      "timeout": 120
+    }
+  }
+}

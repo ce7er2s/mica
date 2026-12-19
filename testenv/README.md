@@ -64,7 +64,7 @@ are only reachable from the `client` through `bastion` using `ProxyJump`.
 | Service | Image / base | Role |
 | --- | --- | --- |
 | `init` | `alpine:3.20.10` + `openssh-keygen` | One-shot generator for keys, host keys, known_hosts, passwords, `auth.yaml`, Vault fixtures and `ssh_config`. Runs with `network_mode: none`, writes the named volume `runtime-data`. |
-| `client` | `golang:1.27.5-bookworm` builder -> `python:3.12.16-slim-bookworm` + `openssh-client`, `tar`, `gzip`, `zstd` | Builds and runs `mica-mcp` (`/usr/local/bin/mica-mcp`), the smoke client, and local upload/download fixtures. Mounts the repo read-only at `/workspace` and runtime fixtures read-only at `/runtime`. |
+| `client` | `golang:1.27.5-bookworm` builder -> `node:24.13.0-bookworm-slim` + Pi harness (`@earendil-works/pi-coding-agent@1.10.0`), `openssh-client`, `tar`, `gzip`, `zstd`, `python3`, `ripgrep`, `git` | Builds and runs `mica-mcp` (`/usr/local/bin/mica-mcp`), the smoke client, and an interactive Pi agent with `mica` MCP configured. Mounts the repo read-only at `/workspace` and runtime fixtures read-only at `/runtime`. |
 | `bastion` | `alpine:3.20.10` + `openssh-server` | Jump host on both networks; key-only user `jump`; TCP forwarding enabled. Not exposed to MCP (`no @mcp allow`). |
 | `debian-target` | `debian:bookworm-20261218-slim` + `openssh-server`, `sudo`, `bash`, `tar`, `gzip`, `zstd` | Normal target behind `ProxyJump`; supports SFTP and `auto` archive compression picks `zstd`. |
 | `rocky-target` | `rockylinux:9.9.20261112-minimal` + `openssh-server`, `sudo`, `tar`, `gzip` | Second normal distro behind `ProxyJump`; `tar` and `gzip` present, `zstd` deliberately absent so `auto` picks `gzip`. |
@@ -177,6 +177,70 @@ docker compose -f testenv/docker-compose.yml exec -T client sh -c '. /runtime/en
 ```
 
 These are test-only secrets; do not reuse them outside this environment.
+
+## Pi agent inside the client container
+
+The `client` image includes the Pi harness and has a user-level MCP config at
+`/root/.pi/agent/mcp.json` registering `mica-mcp` as the `mica` server:
+
+```json
+{
+  "mcpServers": {
+    "mica": {
+      "command": "/usr/local/bin/mica-mcp",
+      "args": [
+        "-config", "/runtime/ssh_config",
+        "-auth-config", "/etc/mica/auth-config.yaml",
+        "-runtime-dir", "/tmp/mica-run"
+      ],
+      "exposure": "direct"
+    }
+  }
+}
+```
+
+`/etc/mica/auth-config.yaml` uses the generated runtime fixtures: native
+`ssh_config`, Vault KV v2 at `http://vault-mock:8200` with
+`/runtime/vault_token`, and static `/runtime/auth.yaml`.
+
+Start the stack, verify the MCP connection, then enter Pi:
+
+```sh
+make testenv-up
+
+# Connect check: should show mica connected with its tools
+docker compose -f testenv/docker-compose.yml exec -T client pi mcp list
+
+# Interactive agent (same as: docker compose ... exec -it client pi)
+make testenv-pi
+```
+
+Inside Pi, `/mcp` shows the `mica` server and its tools. Try a prompt such as:
+
+```text
+Use the mica MCP tools: call ssh_list_targets, connect to lab-alpine, run
+uname -a, then disconnect.
+```
+
+Model credentials are not baked into the image. Either pass a provider key to
+the exec process, for example:
+
+```sh
+docker compose -f testenv/docker-compose.yml exec -it \
+  -e OPENROUTER_API_KEY="$OPENROUTER_API_KEY" client pi
+```
+
+or run `pi` inside the container and use `/login`, or copy a host auth file into
+the container for the lifetime of the container:
+
+```sh
+docker compose -f testenv/docker-compose.yml cp \
+  ~/.pi/agent/auth.json client:/root/.pi/agent/auth.json
+docker compose -f testenv/docker-compose.yml exec -it client pi
+```
+
+The client mounts the repository read-only at `/workspace`; use the MCP `mica`
+tools for target operations and `/tmp` for any local scratch files.
 
 ## Smoke test coverage
 
