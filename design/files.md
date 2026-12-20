@@ -99,6 +99,10 @@ selected by a pattern.
 
 ## Caveats and guards
 
+Archive extraction is staged in a fresh sibling temporary directory and then
+replaces the target directory, so a pre-existing symlink in the target cannot
+redirect extracted files outside the destination.
+
 Remote paths support `~` / `~/...` expansion and relative paths resolve against
 the session `cwd`.
 

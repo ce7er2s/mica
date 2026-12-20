@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -155,16 +156,19 @@ func archiveCreateScript(localDir, compression string) string {
 	}
 }
 
-func archiveExtractRemoteScript(target, compression string) string {
-	script := "mkdir -p " + shellQuote(target) + " || exit 10\n"
+func archiveExtractRemoteScript(target, temp, compression string) string {
+	parent := path.Dir(target)
+	script := "mkdir -p " + shellQuote(parent) + " || exit 10\n"
+	script += "rm -rf " + shellQuote(temp) + " && mkdir -p " + shellQuote(temp) + " || exit 11\n"
 	switch compression {
 	case "zstd":
-		script += "zstd -d -q -c | tar -xf - -C " + shellQuote(target) + " || exit 11\n"
+		script += "zstd -d -q -c | tar -xf - -C " + shellQuote(temp) + " || { rm -rf " + shellQuote(temp) + "; exit 12; }\n"
 	case "gzip":
-		script += "gzip -dc | tar -xf - -C " + shellQuote(target) + " || exit 11\n"
+		script += "gzip -dc | tar -xf - -C " + shellQuote(temp) + " || { rm -rf " + shellQuote(temp) + "; exit 12; }\n"
 	default:
-		script += "tar -xf - -C " + shellQuote(target) + " || exit 11\n"
+		script += "tar -xf - -C " + shellQuote(temp) + " || { rm -rf " + shellQuote(temp) + "; exit 12; }\n"
 	}
+	script += "rm -rf " + shellQuote(target) + " && mv " + shellQuote(temp) + " " + shellQuote(target) + " || { rm -rf " + shellQuote(temp) + "; exit 13; }\n"
 	return script
 }
 
@@ -193,12 +197,19 @@ func archiveExtractLocalScript(target, compression string) string {
 }
 
 func (s *Session) uploadDirArchiveLocked(ctx context.Context, localDir, remoteTarget string, compression *string) (string, error) {
+	if remoteTarget == "" || remoteTarget == "/" || remoteTarget == "." {
+		return "", toolerr.Newf("path_invalid", "unsafe remote directory target %q", remoteTarget)
+	}
 	comp, err := s.chooseCompressionLocked(ctx, compression)
 	if err != nil {
 		return "", err
 	}
+	token, err := randomToken()
+	if err != nil {
+		return "", toolerr.Newf("internal_error", "generate temp name: %v", err)
+	}
 	localScript := archiveCreateScript(localDir, comp)
-	remoteScript := archiveExtractRemoteScript(remoteTarget, comp)
+	remoteScript := archiveExtractRemoteScript(remoteTarget, remoteTarget+".mica-tmp-"+token, comp)
 
 	localCmd := exec.Command("sh", "-c", localScript)
 	stdout, err := localCmd.StdoutPipe()

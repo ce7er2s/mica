@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,5 +108,60 @@ func TestUploadMultiWithDirectoryPrevalidation(t *testing.T) {
 	}
 	if _, err := os.Stat(remoteDir); !os.IsNotExist(err) {
 		t.Fatalf("partial upload created remote destination: err=%v", err)
+	}
+}
+
+func TestUploadDirectoryDoesNotFollowExistingSymlink(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	escape := filepath.Join(base, "escape")
+	if err := os.MkdirAll(escape, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "parent")
+	if err := os.MkdirAll(filepath.Join(parent, "src", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(parent, "src", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(escape, filepath.Join(parent, "src", "sub")); err != nil {
+		t.Fatal(err)
+	}
+
+	local := filepath.Join(base, "local", "src")
+	if err := os.MkdirAll(filepath.Join(local, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "sub", "pwn.txt"), []byte("PWNED_REMOTE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := fakeSSHSession(t, "stream")
+	res, err := s.Upload(ctx, UploadRequest{
+		RemotePath:  parent,
+		LocalPath:   &local,
+		Compression: strPtr("none"),
+		Transfer:    strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RemotePath != filepath.Join(parent, "src") {
+		t.Fatalf("unexpected target: %#v", res)
+	}
+	if _, err := os.Stat(filepath.Join(escape, "pwn.txt")); !os.IsNotExist(err) {
+		t.Fatalf("archive extraction escaped through symlink: err=%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(parent, "src", "sub", "pwn.txt")); err != nil || string(data) != "PWNED_REMOTE" {
+		t.Fatalf("file not extracted into target: %q err=%v", data, err)
+	}
+	info, err := os.Lstat(filepath.Join(parent, "src", "sub"))
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("target sub entry should be a real directory: %v", info)
 	}
 }
