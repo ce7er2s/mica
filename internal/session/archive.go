@@ -185,7 +185,7 @@ func archiveRemoteCreateScript(src, compression string) string {
 }
 
 func archiveExtractLocalScript(target, compression string) string {
-	base := "tar -xf - -C " + shellQuote(target)
+	base := "tar --no-same-owner --no-same-permissions -xf - -C " + shellQuote(target)
 	switch compression {
 	case "zstd":
 		return "zstd -d -q -c | " + base
@@ -240,15 +240,30 @@ func (s *Session) uploadDirArchiveLocked(ctx context.Context, localDir, remoteTa
 }
 
 func (s *Session) downloadDirArchiveLocked(ctx context.Context, remoteSrc, localTarget string, compression *string) (string, error) {
+	cleanTarget := filepath.Clean(localTarget)
+	if cleanTarget == "" || cleanTarget == "." || cleanTarget == string(filepath.Separator) {
+		return "", toolerr.Newf("path_invalid", "unsafe local directory target %q", localTarget)
+	}
 	comp, err := s.chooseCompressionLocked(ctx, compression)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(localTarget, 0o755); err != nil {
+	parent := filepath.Dir(localTarget)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", toolerr.WithDetails("local_io_error", "create local directory failed", map[string]any{"error": err.Error()})
 	}
+	tmpDir, err := os.MkdirTemp(parent, ".mica-tmp-*")
+	if err != nil {
+		return "", toolerr.WithDetails("local_io_error", "create local temp directory failed", map[string]any{"error": err.Error()})
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 	remoteScript := archiveRemoteCreateScript(remoteSrc, comp)
-	localScript := archiveExtractLocalScript(localTarget, comp)
+	localScript := archiveExtractLocalScript(tmpDir, comp)
 
 	localCmd := exec.Command("sh", "-c", localScript)
 	stdin, err := localCmd.StdinPipe()
@@ -280,5 +295,12 @@ func (s *Session) downloadDirArchiveLocked(ctx context.Context, remoteSrc, local
 	if waitErr != nil {
 		return "", toolerr.WithDetails("transfer_failed", "local archive extraction failed", map[string]any{"stderr": strings.TrimSpace(localErr.String()), "error": waitErr.Error()})
 	}
+	if err := os.RemoveAll(localTarget); err != nil {
+		return "", toolerr.WithDetails("local_io_error", "replace local target failed", map[string]any{"error": err.Error()})
+	}
+	if err := os.Rename(tmpDir, localTarget); err != nil {
+		return "", toolerr.WithDetails("local_io_error", "move extracted directory failed", map[string]any{"error": err.Error()})
+	}
+	cleanupTmp = false
 	return comp, nil
 }

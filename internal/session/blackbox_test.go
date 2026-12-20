@@ -165,3 +165,56 @@ func TestUploadDirectoryDoesNotFollowExistingSymlink(t *testing.T) {
 		t.Fatalf("target sub entry should be a real directory: %v", info)
 	}
 }
+
+func TestDownloadDirectoryDropsSetuidAndFlags(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("tar not installed")
+	}
+	script := archiveExtractLocalScript("/tmp/x", "none")
+	if !strings.Contains(script, "--no-same-owner") || !strings.Contains(script, "--no-same-permissions") {
+		t.Fatalf("local extraction script lacks harden flags: %s", script)
+	}
+	remoteScript := archiveExtractRemoteScript("/target", "/target.tmp", "none")
+	if !strings.Contains(remoteScript, "rm -rf '/target'") || !strings.Contains(remoteScript, "/target.tmp") {
+		t.Fatalf("remote extraction script does not replace target from temp: %s", remoteScript)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	src := filepath.Join(base, "remote-dir")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "suid.bin")
+	if err := os.WriteFile(file, []byte("suid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o4755); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(file); err != nil || info.Mode()&os.ModeSetuid == 0 {
+		t.Skip("filesystem does not preserve setuid bit for test fixture")
+	}
+	target := filepath.Join(base, "downloaded")
+	s := fakeSSHSession(t, "stream")
+	res, err := s.Download(ctx, DownloadRequest{
+		RemotePath:  src,
+		LocalPath:   &target,
+		Compression: strPtr("none"),
+		Transfer:    strPtr("stream"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.LocalPath == nil || *res.LocalPath != target {
+		t.Fatalf("unexpected download result: %#v", res)
+	}
+	info, err := os.Stat(filepath.Join(target, "suid.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSetuid != 0 {
+		t.Fatalf("downloaded directory preserved setuid bit: %v", info.Mode())
+	}
+}

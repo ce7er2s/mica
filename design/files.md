@@ -101,7 +101,9 @@ selected by a pattern.
 
 Archive extraction is staged in a fresh sibling temporary directory and then
 replaces the target directory, so a pre-existing symlink in the target cannot
-redirect extracted files outside the destination.
+redirect extracted files outside the destination. Local tar extraction uses
+`--no-same-owner --no-same-permissions` to avoid preserving foreign ownership
+and setuid/setgid bits from remote archives.
 
 Remote paths support `~` / `~/...` expansion and relative paths resolve against
 the session `cwd`.
