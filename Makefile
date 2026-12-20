@@ -2,11 +2,16 @@ GO ?= go
 PROTOC ?= protoc
 BIN := bin/mica-mcp
 COMPOSE_TESTENV := docker compose -f testenv/docker-compose.yml
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+VERSION_PKG := github.com/ce7er2s/mica/internal/version
+LDFLAGS := -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).Date=$(BUILD_DATE)
 
 .PHONY: build test vet fmt generate clean run testenv-up testenv-down testenv-smoke testenv-pi
 
 build:
-	$(GO) build -o $(BIN) ./cmd/mica-mcp
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/mica-mcp
 
 test:
 	$(GO) test ./...
@@ -23,7 +28,7 @@ generate:
 		proto/remote_mcp/v1/*.proto
 
 run:
-	$(GO) run ./cmd/mica-mcp
+	$(GO) run -ldflags "$(LDFLAGS)" ./cmd/mica-mcp
 
 clean:
 	rm -rf bin

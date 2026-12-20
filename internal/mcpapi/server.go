@@ -11,6 +11,7 @@ import (
 	"github.com/ce7er2s/mica/internal/session"
 	"github.com/ce7er2s/mica/internal/targets"
 	"github.com/ce7er2s/mica/internal/toolerr"
+	"github.com/ce7er2s/mica/internal/version"
 )
 
 const serverInstructions = `Tools for SSH targets exposed from ~/.ssh/config. Start with ssh_list_targets.
@@ -29,7 +30,7 @@ type API struct {
 func New(catalog *targets.Catalog, manager *session.Manager) *mcp.Server {
 	api := &API{catalog: catalog, manager: manager}
 	server := mcp.NewServer(
-		&mcp.Implementation{Name: "mica", Version: "0.1.0"},
+		&mcp.Implementation{Name: "mica", Version: version.ResolvedVersion()},
 		&mcp.ServerOptions{Instructions: serverInstructions},
 	)
 

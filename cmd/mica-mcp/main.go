@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/ce7er2s/mica/internal/mcpapi"
 	"github.com/ce7er2s/mica/internal/session"
 	"github.com/ce7er2s/mica/internal/targets"
+	"github.com/ce7er2s/mica/internal/version"
 )
 
 func main() {
@@ -30,8 +32,13 @@ func main() {
 		runtimeDir     = flag.String("runtime-dir", "", "directory for control sockets")
 		ttl            = flag.Duration("ttl", 600*time.Second, "session idle TTL")
 		maxOutput      = flag.Int("max-output", 1<<20, "per-stream output limit in bytes")
+		showVersion    = flag.Bool("version", false, "print version information and exit")
 	)
 	flag.Parse()
+	if *showVersion {
+		fmt.Fprint(os.Stdout, version.Format())
+		return
+	}
 
 	configFile := *configPath
 	explicitConfig := configFile != ""
