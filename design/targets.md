@@ -10,7 +10,7 @@ Directives are comments with a dedicated namespace:
 
 ```sshconfig
 Host lab-bmc-1
-    # @mcp allow tags=lab,bmc desc="BMC for lab stand 1" transfer=stream
+    # @mcp allow tags=lab,bmc desc="BMC for lab stand 1" transfer=stream auth=ssh_config
     HostName 10.0.0.51
     User root
     StrictHostKeyChecking no
@@ -18,7 +18,7 @@ Host lab-bmc-1
     LogLevel ERROR
 
 Host lab-app-1
-    # @mcp allow tags=lab desc="App stand lab-1"
+    # @mcp allow tags=lab desc="App stand lab-1" auth=vault-cred,static-cred
     HostName 10.0.0.52
     User deploy
     ProxyJump bastion
@@ -63,6 +63,19 @@ filtering.
 The default is `auto`. `transfer=stream` exists for known BMC or old dropbear
 targets to skip failed SFTP attempts. The transfer mode can also be overridden
 per tool call.
+
+`auth=<name1>,<name2>,...` is optional and selects an ordered credential chain
+for that target. Names reference credential definitions from the runtime auth
+config (`design/auth.md`). Order is significant: candidates are tried in the
+listed order, and repeating a name deliberately repeats that attempt. When
+`auth=` is omitted, targets use the configured `default` chain. `auth=` does
+not affect allowlist visibility; a target still requires `allow`.
+
+The ssh config parser does not read the auth config, so it stores the raw
+ordered names in the target profile (`auth_chain`). Unknown names are reported
+when connecting, not when listing targets: `ssh_connect` fails with a clear
+`invalid_argument` error naming the target and unknown credential(s) and does
+not silently fall back to the default chain.
 
 ## Host parameters stay native OpenSSH
 
@@ -112,6 +125,7 @@ If verification is disabled, the profile includes a warning. Example card:
   "alias": "lab-bmc-1",
   "description": "BMC for lab stand 1",
   "tags": ["lab", "bmc"],
+  "auth_chain": ["ssh_config"],
   "hostname": "10.0.0.51",
   "user": "root",
   "port": 22,
@@ -122,7 +136,9 @@ If verification is disabled, the profile includes a warning. Example card:
 }
 ```
 
-Identity file paths and credentials are not included. `user`, `port` and
-`hostname` are display information from effective ssh config and do not change
-how the connection is made. `ssh -G` output can be cached keyed by config file
+Identity file paths, secret values and resolved credential details are not
+included; `auth_chain` contains only the ordered credential names declared in
+ssh config (empty when the target uses the configured default chain). `user`,
+`port` and `hostname` are display information from effective ssh config and do
+not change how the connection is made. `ssh -G` output can be cached keyed by config file
 mtime to avoid spawning a process per host on every listing.

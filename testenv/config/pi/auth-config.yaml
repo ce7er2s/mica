@@ -1,8 +1,65 @@
-providers:
-  - type: ssh_config
-  - type: vault
-    addr: http://vault-mock:8200
+version: 1
+
+sources:
+  vault-main:
+    type: vault
+    address: http://vault-mock:8200
     token_file: /runtime/vault_token
-    prefix: secret/ssh
-  - type: static
-    file: /runtime/auth.yaml
+    mount: secret
+    version: v2
+  static-files:
+    type: yaml
+    path: /runtime/auth.yaml
+
+credentials:
+  - name: ssh_config
+    type: ssh_config
+  - name: static-keyuser
+    type: file
+    username: keyuser
+    path: /runtime/passwords/keyuser_pw
+    sudo_password_path: /runtime/passwords/keyuser_pw
+  - name: static-ghost
+    type: yaml
+    source: static-files
+    username: .["lab-static"].credentials[0].user
+    password: .["lab-static"].credentials[0].password
+  - name: static
+    type: yaml
+    source: static-files
+    username: .["lab-static"].credentials[1].user
+    password: .["lab-static"].credentials[1].password
+    sudo_password: .["lab-static"].credentials[1].sudo_password
+  - name: static-badsudo
+    type: yaml
+    source: static-files
+    username: .["lab-badsudo"].credentials[1].user
+    password: .["lab-badsudo"].credentials[1].password
+    sudo_password: .["lab-badsudo"].credentials[1].sudo_password
+  - name: vault-ghost
+    type: vault
+    source: vault-main
+    path: ssh/{alias}
+    username: .credentials[0].user
+    password: .credentials[0].password
+  - name: vault
+    type: vault
+    source: vault-main
+    path: ssh/{alias}
+    username: .credentials[1].user
+    password: .credentials[1].password
+    sudo_password: .credentials[1].sudo_password
+  - name: nopass
+    type: file
+    username: nopass
+    path: /runtime/passwords/nopass_pw
+    sudo_password_path: /runtime/passwords/nopass_pw
+  - name: tty
+    type: file
+    username: ttyuser
+    path: /runtime/passwords/ttyuser_pw
+    sudo_password_path: /runtime/passwords/ttyuser_pw
+
+default:
+  - ssh_config
+  - static-keyuser

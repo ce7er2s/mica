@@ -3,7 +3,7 @@
 # All IdentityFile and UserKnownHostsFile paths refer to the client container.
 
 Host lab-debian
-    # @mcp allow tags=lab,debian,proxy desc="Debian via bastion, key auth, SFTP + tar/gzip/zstd" transfer=auto
+    # @mcp allow tags=lab,debian,proxy desc="Debian via bastion, key auth, SFTP + tar/gzip/zstd" transfer=auto auth=ssh_config
     HostName debian-target
     User keyuser
     ProxyJump bastion
@@ -14,7 +14,7 @@ Host lab-debian
     LogLevel ERROR
 
 Host rocky-strict
-    # @mcp allow tags=rocky,proxy,strict desc="Rocky via bastion, strict host key verification" transfer=auto
+    # @mcp allow tags=rocky,proxy,strict desc="Rocky via bastion, strict host key verification" transfer=auto auth=ssh_config
     HostName rocky-target
     User keyuser
     ProxyJump bastion
@@ -35,7 +35,7 @@ Host lab-alpine
     LogLevel ERROR
 
 Host alpine-strict
-    # @mcp allow tags=alpine,strict desc="Alpine direct, strict host key verification" transfer=auto
+    # @mcp allow tags=alpine,strict desc="Alpine direct, strict host key verification" transfer=auto auth=ssh_config
     HostName alpine-target
     User keyuser
     IdentityFile /runtime/keys/id_ed25519
@@ -45,7 +45,7 @@ Host alpine-strict
     LogLevel ERROR
 
 Host lab-mismatch
-    # @mcp allow tags=lab,hostkey desc="Known hosts mismatch scenario" transfer=auto
+    # @mcp allow tags=lab,hostkey desc="Known hosts mismatch scenario" transfer=auto auth=ssh_config
     HostName alpine-target
     User keyuser
     IdentityFile /runtime/keys/id_ed25519
@@ -55,7 +55,7 @@ Host lab-mismatch
     LogLevel ERROR
 
 Host lab-static
-    # @mcp allow tags=lab,static,auth desc="Password fallback via static auth.yaml and askpass" transfer=auto
+    # @mcp allow tags=lab,static,auth desc="Password fallback via static auth.yaml and askpass" transfer=auto auth=static-ghost,static
     HostName alpine-target
     User ghost
     IdentitiesOnly yes
@@ -64,7 +64,7 @@ Host lab-static
     LogLevel ERROR
 
 Host lab-vault
-    # @mcp allow tags=lab,vault,auth desc="Password fallback via Vault KV v2 mock and askpass" transfer=auto
+    # @mcp allow tags=lab,vault,auth desc="Password fallback via Vault KV v2 mock and askpass" transfer=auto auth=vault-ghost,vault
     HostName alpine-target
     User ghost
     IdentitiesOnly yes
@@ -73,7 +73,7 @@ Host lab-vault
     LogLevel ERROR
 
 Host lab-badsudo
-    # @mcp allow tags=lab,sudo desc="Password login with a wrong sudo_password override" transfer=auto
+    # @mcp allow tags=lab,sudo desc="Password login with a wrong sudo_password override" transfer=auto auth=static-ghost,static-badsudo
     HostName alpine-target
     User ghost
     IdentitiesOnly yes
@@ -82,7 +82,7 @@ Host lab-badsudo
     LogLevel ERROR
 
 Host lab-plain
-    # @mcp allow tags=lab,sudo desc="Key auth user without any sudo credentials configured" transfer=auto
+    # @mcp allow tags=lab,sudo desc="Key auth user without any sudo credentials configured" transfer=auto auth=ssh_config
     HostName alpine-target
     User plainuser
     IdentityFile /runtime/keys/id_ed25519
@@ -92,7 +92,7 @@ Host lab-plain
     LogLevel ERROR
 
 Host lab-nopass
-    # @mcp allow tags=lab,sudo desc="Key auth user with NOPASSWD sudo" transfer=auto
+    # @mcp allow tags=lab,sudo desc="Key auth user with NOPASSWD sudo" transfer=auto auth=ssh_config,nopass
     HostName alpine-target
     User nopass
     IdentityFile /runtime/keys/id_ed25519
@@ -102,7 +102,7 @@ Host lab-nopass
     LogLevel ERROR
 
 Host lab-tty
-    # @mcp allow tags=lab,sudo desc="Key auth user with sudo requiretty" transfer=auto
+    # @mcp allow tags=lab,sudo desc="Key auth user with sudo requiretty" transfer=auto auth=ssh_config,tty
     HostName alpine-target
     User ttyuser
     IdentityFile /runtime/keys/id_ed25519
@@ -112,7 +112,7 @@ Host lab-tty
     LogLevel ERROR
 
 Host lab-dropbear
-    # @mcp allow tags=lab,bmc,dropbear desc="BMC-like dropbear: no SFTP, no tar, transfer=stream" transfer=stream
+    # @mcp allow tags=lab,bmc,dropbear desc="BMC-like dropbear: no SFTP, no tar, transfer=stream" transfer=stream auth=ssh_config
     HostName dropbear-target
     User root
     IdentityFile /runtime/keys/id_ed25519

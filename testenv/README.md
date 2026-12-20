@@ -63,7 +63,7 @@ are only reachable from the `client` through `bastion` using `ProxyJump`.
 
 | Service | Image / base | Role |
 | --- | --- | --- |
-| `init` | `alpine:3.20.10` + `openssh-keygen` | One-shot generator for keys, host keys, known_hosts, passwords, `auth.yaml`, Vault fixtures and `ssh_config`. Runs with `network_mode: none`, writes the named volume `runtime-data`. |
+| `init` | `alpine:3.20.10` + `openssh-keygen` | One-shot generator for keys, host keys, known_hosts, passwords, `auth.yaml`, `auth-config.yaml`, Vault fixtures and `ssh_config`. Runs with `network_mode: none`, writes the named volume `runtime-data`. |
 | `client` | `golang:1.27.5-bookworm` builder -> `node:24.13.0-bookworm-slim` + Pi harness (`@earendil-works/pi-coding-agent@1.10.0`), `openssh-client`, `tar`, `gzip`, `zstd`, `python3`, `ripgrep`, `git` | Builds and runs `mica-mcp` (`/usr/local/bin/mica-mcp`), the smoke client, and an interactive Pi agent with `mica` MCP configured. Mounts the repo read-only at `/workspace` and runtime fixtures read-only at `/runtime`. |
 | `bastion` | `alpine:3.20.10` + `openssh-server` | Jump host on both networks; key-only user `jump`; TCP forwarding enabled. Not exposed to MCP (`no @mcp allow`). |
 | `debian-target` | `debian:bookworm-20261218-slim` + `openssh-server`, `sudo`, `bash`, `tar`, `gzip`, `zstd` | Normal target behind `ProxyJump`; supports SFTP and `auto` archive compression picks `zstd`. |
@@ -84,12 +84,12 @@ aliases (plus `bastion` and non-allowed `hidden-target`, which are not listed):
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `lab-debian` | `debian-target` | via `bastion` (`ProxyJump`) | `keyuser` | `ssh_config` key | disabled (`no` + `/dev/null`) -> warning | `auto` | `lab,debian,proxy` |
 | `rocky-strict` | `rocky-target` | via `bastion` | `keyuser` | `ssh_config` key | enabled (`StrictHostKeyChecking yes`, correct `known_hosts`) | `auto` | `rocky,proxy,strict` |
-| `lab-alpine` | `alpine-target` | direct | `keyuser` | `ssh_config` key; also `preferred_auth=static` password fallback | disabled -> warning | `auto` | `lab,alpine,direct` |
+| `lab-alpine` | `alpine-target` | direct | `keyuser` | default chain `ssh_config,static-keyuser`; `preferred_auth=static-keyuser` password fallback | disabled -> warning | `auto` | `lab,alpine,direct` |
 | `alpine-strict` | `alpine-target` | direct | `keyuser` | `ssh_config` key | enabled (correct `known_hosts`) | `auto` | `alpine,strict` |
 | `lab-mismatch` | `alpine-target` | direct | `keyuser` | `ssh_config` key | enabled with wrong `known_hosts` -> mismatch fails | `auto` | `lab,hostkey` |
-| `lab-static` | `alpine-target` | direct | `ghost` (then `pwuser`) | static `auth.yaml` password + askpass | disabled -> warning | `auto` | `lab,static,auth` |
-| `lab-vault` | `alpine-target` | direct | `ghost` (then `vaultuser`) | Vault KV v2 password + askpass | disabled -> warning | `auto` | `lab,vault,auth` |
-| `lab-badsudo` | `alpine-target` | direct | `pwuser` via static auth | static password, wrong `sudo_password` override | disabled -> warning | `auto` | `lab,sudo` |
+| `lab-static` | `alpine-target` | direct | `ghost` (then `pwuser`) | `auth=static-ghost,static` YAML selectors over `auth.yaml` + askpass | disabled -> warning | `auto` | `lab,static,auth` |
+| `lab-vault` | `alpine-target` | direct | `ghost` (then `vaultuser`) | `auth=vault-ghost,vault` Vault KV v2 selectors + askpass | disabled -> warning | `auto` | `lab,vault,auth` |
+| `lab-badsudo` | `alpine-target` | direct | `pwuser` via static auth | `auth=static-ghost,static-badsudo` YAML selectors, wrong `sudo_password` override | disabled -> warning | `auto` | `lab,sudo` |
 | `lab-plain` | `alpine-target` | direct | `plainuser` | key, no sudo credentials | disabled -> warning | `auto` | `lab,sudo` |
 | `lab-nopass` | `alpine-target` | direct | `nopass` | key, `NOPASSWD` sudo | disabled -> warning | `auto` | `lab,sudo` |
 | `lab-tty` | `alpine-target` | direct | `ttyuser` | key, sudo `requiretty` | disabled -> warning | `auto` | `lab,sudo` |
@@ -111,14 +111,17 @@ The `init` service generates everything into the named volume mounted at
 - `/runtime/known_hosts_mismatch` — wrong key for `alpine-target`, used by
   `lab-mismatch`.
 - `/runtime/passwords/*` — generated test-only passwords (random 32 hex chars).
-- `/runtime/auth.yaml` — static credential fixture loaded through
-  `MICA_AUTH_FILE`.
+- `/runtime/auth.yaml` — YAML credential fixture read by the `static-files`
+  source in `/runtime/auth-config.yaml`.
+- `/runtime/auth-config.yaml` — generated runtime auth config using the
+  `version: 1` sources/credentials/default format (also copied into the client
+  image at `/etc/mica/auth-config.yaml` for Pi).
 - `/runtime/vault_secrets.json`, `/runtime/vault_token` — data and token served
   by `vault-mock`.
 - `/runtime/ssh_config` — generated client ssh config (copied from
   `testenv/config/ssh_config`).
-- `/runtime/env.sh` — shell exports for manual runs (`MICA_AUTH_FILE`,
-  `VAULT_ADDR`, `VAULT_SSH_PREFIX`, `VAULT_TOKEN`, `MICA_SSH_CONFIG`).
+- `/runtime/env.sh` — shell exports for manual runs (`MICA_AUTH_CONFIG`,
+  `MICA_SSH_CONFIG`).
 
 The generator is idempotent: it skips work when `/runtime/READY` exists. To
 regenerate keys/passwords, remove the volume with
@@ -199,9 +202,11 @@ The `client` image includes the Pi harness and has a user-level MCP config at
 }
 ```
 
-`/etc/mica/auth-config.yaml` uses the generated runtime fixtures: native
-`ssh_config`, Vault KV v2 at `http://vault-mock:8200` with
-`/runtime/vault_token`, and static `/runtime/auth.yaml`.
+`/etc/mica/auth-config.yaml` uses the new `version: 1` format with shared
+sources: Vault KV v2 at `http://vault-mock:8200` with `/runtime/vault_token`,
+and the YAML fixture `/runtime/auth.yaml`; the `default` chain is
+`ssh_config,static-keyuser` and per-target `auth=` chains select the other
+named credentials.
 
 Start the stack, verify the MCP connection, then enter Pi:
 

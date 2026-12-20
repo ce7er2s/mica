@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,16 +22,16 @@ import (
 )
 
 type ManagerConfig struct {
-	SSHBinary       string
-	SSHConfigPath   string
-	ExplicitConfig  bool
-	RuntimeDir      string
-	IdleTTL         time.Duration
-	MaxOutputBytes  int
-	ConnectTimeout  time.Duration
-	AuthChain       *auth.Chain
-	AuthChainLoader func(context.Context) (*auth.Chain, error)
-	AskpassPath     string
+	SSHBinary          string
+	SSHConfigPath      string
+	ExplicitConfig     bool
+	RuntimeDir         string
+	IdleTTL            time.Duration
+	MaxOutputBytes     int
+	ConnectTimeout     time.Duration
+	AuthRegistry       *auth.Registry
+	AuthRegistryLoader func(context.Context) (*auth.Registry, error)
+	AskpassPath        string
 }
 
 type ConnectOptions struct {
@@ -38,12 +39,12 @@ type ConnectOptions struct {
 }
 
 type Manager struct {
-	cfg             ManagerConfig
-	mu              sync.Mutex
-	sessions        map[string]*Session
-	authChain       *auth.Chain
-	authChainLoader func(context.Context) (*auth.Chain, error)
-	askpassPath     string
+	cfg                ManagerConfig
+	mu                 sync.Mutex
+	sessions           map[string]*Session
+	authRegistry       *auth.Registry
+	authRegistryLoader func(context.Context) (*auth.Registry, error)
+	askpassPath        string
 }
 
 func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
@@ -65,9 +66,9 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 	if err := os.MkdirAll(cfg.RuntimeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create runtime dir: %w", err)
 	}
-	chain := cfg.AuthChain
-	if chain == nil {
-		chain = auth.NewChain()
+	registry := cfg.AuthRegistry
+	if registry == nil {
+		registry = auth.NewEmptyRegistry()
 	}
 	askpass := cfg.AskpassPath
 	if askpass == "" {
@@ -76,11 +77,11 @@ func NewManager(ctx context.Context, cfg ManagerConfig) (*Manager, error) {
 		}
 	}
 	m := &Manager{
-		cfg:             cfg,
-		sessions:        make(map[string]*Session),
-		authChain:       chain,
-		authChainLoader: cfg.AuthChainLoader,
-		askpassPath:     askpass,
+		cfg:                cfg,
+		sessions:           make(map[string]*Session),
+		authRegistry:       registry,
+		authRegistryLoader: cfg.AuthRegistryLoader,
+		askpassPath:        askpass,
 	}
 	go m.cleanupLoop(ctx)
 	return m, nil
@@ -133,22 +134,44 @@ type authAttempt struct {
 }
 
 func (m *Manager) Connect(ctx context.Context, profile targets.Profile, opts ConnectOptions) (*Session, error) {
-	chain := m.authChain
-	if m.authChainLoader != nil {
-		loaded, err := m.authChainLoader(ctx)
+	registry := m.authRegistry
+	if m.authRegistryLoader != nil {
+		loaded, err := m.authRegistryLoader(ctx)
 		if err != nil {
 			return nil, toolerr.WithDetails("internal_error", "failed to load auth configuration", map[string]any{"error": err.Error()})
 		}
-		chain = loaded
+		registry = loaded
 	}
-	creds := chain.Candidates(ctx, profile.Alias)
+	creds, err := registry.Candidates(ctx, profile.Alias, profile.AuthChain)
+	if err != nil {
+		var unknown *auth.UnknownCredentialError
+		if errors.As(err, &unknown) {
+			return nil, toolerr.WithDetails("invalid_argument", err.Error(), map[string]any{
+				"alias":               profile.Alias,
+				"unknown_credentials": unknown.Names,
+			})
+		}
+		return nil, toolerr.WithDetails("internal_error", "failed to resolve auth credentials", map[string]any{"error": err.Error()})
+	}
 	if len(creds) == 0 {
 		return nil, toolerr.New("auth_no_candidates", "no authentication candidates available")
 	}
 	attempts := make([]authAttempt, 0, len(creds))
 	for i := range creds {
 		c := creds[i]
-		attempts = append(attempts, authAttempt{source: c.Source, cred: &c})
+		attempts = append(attempts, authAttempt{source: c.Name, cred: &c})
+	}
+	if opts.PreferredAuth != "" {
+		matched := false
+		for _, attempt := range attempts {
+			if attemptMatchesPreferred(attempt, opts.PreferredAuth) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, toolerr.Newf("invalid_argument", "unknown preferred_auth %q", opts.PreferredAuth)
+		}
 	}
 	attempts = reorderAttempts(attempts, opts.PreferredAuth)
 
@@ -191,13 +214,26 @@ func (m *Manager) Connect(ctx context.Context, profile targets.Profile, opts Con
 	return succeeded, nil
 }
 
+func attemptMatchesPreferred(attempt authAttempt, preferred string) bool {
+	if attempt.source == preferred {
+		return true
+	}
+	if attempt.cred != nil && attempt.cred.Name == preferred {
+		return true
+	}
+	if attempt.cred != nil && attempt.cred.Type == preferred {
+		return true
+	}
+	return false
+}
+
 func reorderAttempts(attempts []authAttempt, preferred string) []authAttempt {
-	if preferred == "" || preferred == "ssh_config" {
+	if preferred == "" {
 		return attempts
 	}
 	var first, rest []authAttempt
 	for _, a := range attempts {
-		if a.source == preferred {
+		if attemptMatchesPreferred(a, preferred) {
 			first = append(first, a)
 		} else {
 			rest = append(rest, a)
@@ -247,7 +283,7 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 	}()
 
 	user := profile.User
-	authSource := auth.SourceSSHConfig
+	authSource := auth.CredentialTypeSSHConfig
 
 	args := []string{}
 	if m.cfg.ExplicitConfig && m.cfg.SSHConfigPath != "" {
@@ -257,8 +293,10 @@ func (m *Manager) connectAttempt(ctx context.Context, profile targets.Profile, a
 
 	cred := attempt.cred
 	if cred != nil {
-		if cred.Source != "" {
-			authSource = cred.Source
+		if cred.Name != "" {
+			authSource = cred.Name
+		} else if cred.Type != "" {
+			authSource = cred.Type
 		}
 		if cred.User != "" {
 			user = cred.User

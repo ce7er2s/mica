@@ -28,7 +28,7 @@ func main() {
 	}
 	var (
 		configPath     = flag.String("config", "", "path to ssh config (default ~/.ssh/config)")
-		authConfigPath = flag.String("auth-config", "", "path to auth provider config (default ~/.remote_mcp/auth-config.yaml; env MICA_AUTH_CONFIG)")
+		authConfigPath = flag.String("auth-config", "", "path to auth config (default ~/.remote_mcp/auth-config.yaml; env MICA_AUTH_CONFIG)")
 		runtimeDir     = flag.String("runtime-dir", "", "directory for control sockets")
 		ttl            = flag.Duration("ttl", 600*time.Second, "session idle TTL")
 		maxOutput      = flag.Int("max-output", 1<<20, "per-stream output limit in bytes")
@@ -54,7 +54,7 @@ func main() {
 	log.SetPrefix("mica-mcp: ")
 
 	catalog := targets.NewCatalog(configFile, explicitConfig)
-	authChain, err := buildAuthChain(*authConfigPath)
+	authRegistry, err := buildAuthRegistry(*authConfigPath)
 	if err != nil {
 		log.Printf("init auth config: %v", err)
 		os.Exit(1)
@@ -65,9 +65,9 @@ func main() {
 		RuntimeDir:     *runtimeDir,
 		IdleTTL:        *ttl,
 		MaxOutputBytes: *maxOutput,
-		AuthChain:      authChain,
-		AuthChainLoader: func(context.Context) (*auth.Chain, error) {
-			return buildAuthChain(*authConfigPath)
+		AuthRegistry:   authRegistry,
+		AuthRegistryLoader: func(context.Context) (*auth.Registry, error) {
+			return buildAuthRegistry(*authConfigPath)
 		},
 	})
 	if err != nil {
@@ -83,11 +83,11 @@ func main() {
 	}
 }
 
-// buildAuthChain is the composition root for credential providers. It loads
-// the runtime provider config selected by -auth-config, MICA_AUTH_CONFIG, or
-// the default path, and falls back to ssh_config -> vault (when configured)
-// -> static when no config file exists.
-func buildAuthChain(authConfigFlag string) (*auth.Chain, error) {
+// buildAuthRegistry is the composition root for credentials. It loads the
+// runtime auth config selected by -auth-config, MICA_AUTH_CONFIG, or the
+// default path, and falls back to the built-in env-based default chain when no
+// config file exists.
+func buildAuthRegistry(authConfigFlag string) (*auth.Registry, error) {
 	home, _ := os.UserHomeDir()
 	env := auth.ConfigEnv{
 		HomeDir:    home,
@@ -95,19 +95,19 @@ func buildAuthChain(authConfigFlag string) (*auth.Chain, error) {
 		HTTPClient: &http.Client{Timeout: 5 * time.Second},
 	}
 	if authConfigFlag != "" {
-		return auth.LoadChainFromFile(authConfigFlag, env)
+		return auth.LoadRegistryFromFile(authConfigFlag, env)
 	}
 	if envPath := strings.TrimSpace(os.Getenv("MICA_AUTH_CONFIG")); envPath != "" {
-		return auth.LoadChainFromFile(envPath, env)
+		return auth.LoadRegistryFromFile(envPath, env)
 	}
 	if defaultPath := auth.DefaultConfigPath(home); defaultPath != "" {
-		chain, err := auth.LoadChainFromFile(defaultPath, env)
-		if err == nil {
-			return chain, nil
+		if _, statErr := os.Stat(defaultPath); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return auth.DefaultRegistry(env)
+			}
+			return nil, statErr
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+		return auth.LoadRegistryFromFile(defaultPath, env)
 	}
-	return auth.BuildChain(auth.DefaultConfig(env), env)
+	return auth.DefaultRegistry(env)
 }

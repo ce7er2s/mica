@@ -20,6 +20,7 @@ import time
 RUNTIME_DIR = "/runtime"
 DEFAULT_BIN = "/usr/local/bin/mica-mcp"
 DEFAULT_SSH_CONFIG = "/runtime/ssh_config"
+DEFAULT_AUTH_CONFIG = "/runtime/auth-config.yaml"
 WORK_DIR = "/tmp/mica-smoke"
 LOCAL_OUT = os.path.join(WORK_DIR, "out")
 LOCAL_FIXTURES = os.path.join(WORK_DIR, "fixtures")
@@ -42,18 +43,7 @@ EXPECTED_ALLOWED = {
 
 
 def build_env():
-    env = os.environ.copy()
-    with open(os.path.join(RUNTIME_DIR, "vault_token"), encoding="utf-8") as f:
-        token = f.read().strip()
-    env.update(
-        {
-            "MICA_AUTH_FILE": os.path.join(RUNTIME_DIR, "auth.yaml"),
-            "VAULT_ADDR": "http://vault-mock:8200",
-            "VAULT_SSH_PREFIX": "secret/ssh",
-            "VAULT_TOKEN": token,
-        }
-    )
-    return env
+    return os.environ.copy()
 
 
 class ToolResult:
@@ -226,6 +216,8 @@ class Smoke:
             [
                 "-config",
                 self.ssh_config,
+                "-auth-config",
+                DEFAULT_AUTH_CONFIG,
                 "-runtime-dir",
                 runtime_dir,
                 "-ttl",
@@ -363,6 +355,18 @@ class Smoke:
         )
         assert_eq(rocky["warnings"], [], "rocky-strict warnings")
 
+        assert_eq(
+            targets["lab-static"]["auth_chain"],
+            ["static-ghost", "static"],
+            "lab-static auth_chain",
+        )
+        assert_eq(
+            targets["lab-vault"]["auth_chain"],
+            ["vault-ghost", "vault"],
+            "lab-vault auth_chain",
+        )
+        assert_eq(targets["lab-alpine"]["auth_chain"], [], "lab-alpine default auth_chain")
+
         db = targets["lab-dropbear"]
         assert_eq(db["transfer_mode"], "stream", "lab-dropbear transfer_mode")
         assert_eq(db["host_key_verification"], "disabled", "lab-dropbear host key")
@@ -461,8 +465,8 @@ class Smoke:
         assert_eq(res["stdout"].strip(), "0", "lab-vault sudo id")
 
     def check_preferred_auth_static(self):
-        data = self.connect("lab-alpine", preferred_auth="static")
-        assert_eq(data["auth_source"], "static", "preferred_auth static source")
+        data = self.connect("lab-alpine", preferred_auth="static-keyuser")
+        assert_eq(data["auth_source"], "static-keyuser", "preferred_auth static source")
         assert_eq(data["user"], "keyuser", "preferred_auth static user")
         out = self.exec_ok(data["session_id"], "id -un")["stdout"]
         assert_in("keyuser", out, "preferred_auth static id")
@@ -1294,6 +1298,8 @@ class Smoke:
             [
                 "-config",
                 self.ssh_config,
+                "-auth-config",
+                DEFAULT_AUTH_CONFIG,
                 "-runtime-dir",
                 runtime_dir,
                 "-ttl",

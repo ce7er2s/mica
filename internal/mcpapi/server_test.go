@@ -24,7 +24,7 @@ func TestServerListsTargetsOverMCP(t *testing.T) {
 	configPath := filepath.Join(dir, "config")
 	if err := os.WriteFile(configPath, []byte(`
 Host lab-1
-    # @mcp allow tags=lab desc="Lab one"
+    # @mcp allow tags=lab desc="Lab one" auth=vault-cred,static-cred
     HostName 10.0.0.1
     User root
     Port 22
@@ -75,7 +75,8 @@ Host lab-1
 	}
 	var out struct {
 		Targets []struct {
-			Alias string `json:"alias"`
+			Alias     string   `json:"alias"`
+			AuthChain []string `json:"auth_chain"`
 		} `json:"targets"`
 	}
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
@@ -83,6 +84,9 @@ Host lab-1
 	}
 	if len(out.Targets) != 1 || out.Targets[0].Alias != "lab-1" {
 		t.Fatalf("unexpected targets: %#v", out)
+	}
+	if len(out.Targets[0].AuthChain) != 2 || out.Targets[0].AuthChain[0] != "vault-cred" || out.Targets[0].AuthChain[1] != "static-cred" {
+		t.Fatalf("unexpected auth chain: %#v", out.Targets[0].AuthChain)
 	}
 
 	errRes, err := clientSession.CallTool(ctx, &mcp.CallToolParams{

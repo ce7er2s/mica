@@ -6,74 +6,169 @@ Authentication and sudo are separate concerns. A session can log in with a key
 and still have a sudo password for that login user.
 
 ```
-Credential
-  user            string
-  ssh_auth        publickey { key_path | key_data } | password
-  source          ssh_config | vault | static
-  sudo_password   optional secret for this user
+Credential (resolved candidate)
+  Name            configured credential definition name
+  Type            ssh_config | vault | json | yaml | file | plaintext | privkey
+  User            login user; empty for the native ssh_config candidate
+  AuthMethod      ssh_config | publickey | password
+  PrivateKey      optional inline key data
+  PrivateKeyPath  optional key file path
+  Password        optional password
+  SudoPassword    optional secret for this user
 ```
+
+The credential `Name` is the stable identity used by per-target `auth=` chains,
+`preferred_auth`, error details and the session `auth_source` field. A
+credential definition can resolve multiple candidates (for example password
+and private key selectors both present, or a target chain listing the same
+name more than once); candidates are attempted in order.
 
 `sudo_password` lives only in server memory for the session lifetime. It may be
 the same value as the SSH password when password auth is used, or it may come
-from a separate Vault or static field when SSH uses a key. Secrets never appear
-in tool responses, logs, or process argv. Passwords are passed via pipe, fd or
-stdin. Static key data can be written to a `0600` temp file in the private
-runtime directory and removed after use.
+from a separate Vault/source field or literal. Secrets never appear in tool
+responses, logs, or process argv. Passwords are passed via pipe, fd or stdin.
+Static key data can be written to a `0600` temp file in the private runtime
+directory and removed after use.
+
+## Runtime configuration format
+
+The runtime auth config is YAML or JSON with strict field parsing (unknown
+fields fail). It has four top-level sections and requires `version: 1`:
+
+```yaml
+version: 1
+
+sources:
+  vault-main:
+    type: vault
+    address: http://127.0.0.1:8200
+    token_file: ~/.vault-token
+    mount: secret              # default: secret
+    version: v2                # default: v2; also v1
+    http_timeout: 5s           # default: 5s
+  static-files:
+    type: yaml
+    path: ~/.remote_mcp/auth.yaml
+
+credentials:
+  - name: native
+    type: ssh_config
+
+  - name: vault-admin
+    type: vault
+    source: vault-main
+    path: ssh/{alias}
+    username: .credentials[0].user
+    password: .credentials[0].password
+    sudo_password: .credentials[0].sudo_password
+
+  - name: file-pass
+    type: file
+    username: deploy
+    path: ~/.remote_mcp/deploy.pass
+    sudo_password_path: ~/.remote_mcp/deploy.sudo
+
+  - name: plain-pass
+    type: plaintext
+    username: lab
+    password: lab-secret
+    sudo_password: lab-secret
+
+  - name: key
+    type: privkey
+    username: deploy
+    private_key_path: ~/.ssh/id_ed25519
+
+default:
+  - native
+  - vault-admin
+```
+
+### Sources
+
+Sources are shared named definitions. Multiple credentials referencing the same
+source use one resolved connection/client or one parsed JSON/YAML document;
+Vault requests for the same source and path within one `ssh_connect` resolution
+are cached.
+
+| Source type | Fields | Resolution |
+| --- | --- | --- |
+| `vault` | `address` (required, `http(s)` URL), `token` or `token_file` (mutually exclusive, one required; `~/` expanded in `token_file`), `mount` (default `secret`, single path segment), `version` (`v2` default or `v1`), `http_timeout` (Go duration, default `5s`, negative rejected) | Vault HTTP API only. KV v2 uses `GET /v1/<mount>/data/<path>` and applies selectors to response `data.data`; KV v1 uses `GET /v1/<mount>/<path>` and applies selectors to response `data`. No raw URL mode. |
+| `json` | `path` (required; `~/` expanded) | File parsed as JSON and converted to a jq input value. A missing or invalid file yields no candidates. |
+| `yaml` | `path` (required; `~/` expanded) | File parsed as YAML, normalized to JSON-compatible values. A missing or invalid file yields no candidates. |
+
+### Credentials
+
+`credentials` is an ordered list of named definitions. Names must be non-empty,
+unique, and free of whitespace, commas and `=`. Unknown credential types,
+duplicate names, missing source references, wrong source types and fields not
+accepted by the credential type fail config load.
+
+The initial config validation also compiles every jq selector, so syntax errors
+fail fast at startup or on reload.
+
+| Credential type | Fields | Behavior |
+| --- | --- | --- |
+| `ssh_config` | none | Emits the faithful OpenSSH candidate. Any other setting is rejected. The system `ssh` resolves User, IdentityFile, agent, ProxyJump and so on. |
+| `vault` | `source` (must reference a `vault` source), `path` (required, supports `{alias}` template), selectors: `username` (required), `password` and/or `private_key` (at least one), `sudo_password` (optional) | Selector values are jq expressions applied to the unwrapped KV payload. A selector is either a shorthand string (using the credential `path`) or an object `{path, selector}` to read from a split/different secret path. |
+| `json` / `yaml` | `source` (must reference a source of the same type), selectors: `username` (required), `password` and/or `private_key` (at least one), `sudo_password` (optional) | Selectors are jq expressions over the parsed file content converted to JSON. A selector is a shorthand string or an object `{source, selector}` to move an individual field to another `json`/`yaml` source. |
+| `file` | `username` (literal, required), `path` (raw password file, required), `sudo_password_path` (optional) | Password file content is used verbatim after trimming trailing CR/LF only. No formatting or parsing is applied. A missing/empty password file yields no candidate; a missing/empty sudo file means no sudo password. |
+| `plaintext` | `username` (literal, required), `password` (literal, required), `sudo_password` (literal, optional) | Literal values are kept exactly as written. |
+| `privkey` | `username` (literal, required), `private_key_path` or `private_key` (mutually exclusive, one required; `~/` expanded in path), `sudo_password` (literal, optional) | Emits a public-key candidate with the path or inline key data. |
+
+For `vault`, `json` and `yaml` credentials:
+
+- Selectors are evaluated with pure-Go `gojq`; no `jq` binary is invoked.
+  Nested and array expressions such as `.username`, `.credentials[0].username`
+  and `.["lab-1"].config.password` are supported.
+- Each selector uses the first result of its expression. A missing result,
+  `null`, empty string or non-string value fails extraction.
+- Required selector extraction failure skips that candidate, not the whole
+  chain: other credentials, or another secret field in the same definition, may
+  still produce a candidate.
+- `sudo_password` is optional. A missing/null/invalid sudo selector means "no
+  sudo password", not an invalid candidate.
+- Definitions are explicit pairs; there are no cartesian products across
+  multiple usernames/passwords. If both `password` and `private_key` selectors
+  extract successfully, the credential emits a public-key candidate followed
+  by a password candidate.
+- Selector object keys are strict: Vault allows `path` and `selector`;
+  `json`/`yaml` allow `source` and `selector`; other keys or applying `path`
+  to file selectors / `source` to Vault selectors are rejected.
+
+### Default chain and target override
+
+`default` is an ordered list of credential names used for targets whose
+`# @mcp allow` directive has no `auth=` setting. Unknown names in `default`
+fail config load. Explicit `default: []` means no default candidates. If the
+`default` key is omitted, all credentials in definition order are used.
+
+Every `auth=` name is resolved when connecting. Unknown names produce a clear
+connect-time `invalid_argument` error naming the target and unknown credential;
+the manager never silently falls back to the default chain or remaining names.
 
 ## Provider composition and dependency injection
 
-Credential lookup is split into three implementations of a small interface:
+Credential resolution is split into providers built from the config:
 
-```go
-type Provider interface {
-    Name() string
-    Candidates(ctx context.Context, alias string) []Credential
-}
-```
+- the `ssh_config` provider emits the faithful OpenSSH candidate;
+- shared Vault sources implement a thin HTTP KV v1/v2 lookup;
+- shared JSON/YAML sources parse a local file once per loaded config;
+- file/plaintext/privkey providers emit literal candidates.
 
-- `SSHConfigProvider` (`ssh_config`) emits the single faithful OpenSSH
-  candidate. It adds no credential overrides and leaves config, keys, agent
-  and proxy behavior to `ssh`.
-- `VaultProvider` (`vault`) performs a KV v2 lookup. All settings are injected
-  through `VaultConfig`: address, token, KV v2 mount/path prefix and HTTP
-  client.
-- `StaticProvider` (`static`) reads plaintext credentials from an injected
-  YAML file path. A missing file yields no candidates.
+`auth.Registry` maps credential names to providers and resolves an ordered
+chain (default or per-target override) into candidates. The composition root
+is `cmd/mica-mcp/main.go` (`buildAuthRegistry`). It loads the runtime auth
+config and injects the registry into `session.Manager` via
+`ManagerConfig.AuthRegistry`, plus a loader callback in
+`ManagerConfig.AuthRegistryLoader`. `session.Manager` does not read
+`VAULT_*`, `MICA_AUTH_*`, config files or any other auth environment
+variables, and it does not decide credential order.
 
-`auth.Chain` holds an ordered slice of injected providers and concatenates
-`Candidates` in that order. It has no implicit providers. `session.Manager`
-receives an `*auth.Chain` in `ManagerConfig.AuthChain`; it does not read
-`VAULT_*`, `MICA_AUTH_FILE`, config files or any other auth environment
-variables, and it does not decide provider order.
-
-The composition root is `cmd/mica-mcp/main.go` (`buildAuthChain`). It loads the
-runtime provider config (or builds the default config when no file exists),
-constructs the ordered providers and injects the chain into `session.Manager`.
-Unit tests inject fake providers, `httptest` Vault servers, temporary YAML
-fixtures and temporary runtime config files directly into the chain.
-
-## Runtime provider configuration
-
-Provider composition is configurable at runtime without rebuilding the binary.
-An auth config file lists providers in application order:
-
-```yaml
-providers:
-  - type: ssh_config
-  - type: vault
-    addr: http://127.0.0.1:8200
-    token_file: ~/.vault-token
-    prefix: secret/ssh
-    http_timeout: 5s
-  - type: static
-    file: ~/.remote_mcp/auth.yaml
-```
-
-The same structure can be written as JSON. Config parsing is strict: unknown
-top-level fields, unknown provider fields, unknown provider types and invalid
-per-provider settings fail fast during startup with an error naming the
-provider index and type. The order of the `providers` list is the provider
-order; omit an entry to disable that provider.
+The config is loaded at startup and reloaded for each new `ssh_connect`; edits
+to sources, credentials, selectors, default chain or settings take effect for
+new sessions without rebuilding or restarting the server. Existing sessions
+keep their credentials and sudo secret until they are disconnected.
 
 Config file selection precedence:
 
@@ -81,121 +176,29 @@ Config file selection precedence:
 2. `MICA_AUTH_CONFIG` environment variable.
 3. Default path `~/.remote_mcp/auth-config.yaml`.
 
-The config is loaded at startup and reloaded for each new `ssh_connect`; edits
-to providers, settings or order take effect for new sessions without rebuilding
-or restarting the server. Existing sessions keep their credentials and
-provider chain until they are disconnected. The session manager receives a
-small loader callback from the composition root, so it still never reads env
-or config files itself.
-
 When the explicitly selected flag or environment path is missing or invalid,
 startup fails. If the default path does not exist, the server uses the built-in
-default chain (`ssh_config`, `vault` when `VAULT_ADDR` and a token are
-configured, then `static`). A missing default config file is not an error; an
-existing default config file with invalid content is.
+no-config fallback: faithful `ssh_config`, then legacy env-based Vault when
+`VAULT_ADDR` and a token are configured, then the legacy static YAML map file
+from `MICA_AUTH_FILE` or `~/.remote_mcp/auth.yaml`. A missing default config
+file is not an error; an existing default config file with invalid content is.
 
-Provider settings:
+### Unit testing seams
 
-| Provider | Settings | Resolution / fallback |
-| --- | --- | --- |
-| `ssh_config` | none | Emits the faithful OpenSSH candidate. Any other setting is rejected. |
-| `vault` | `addr` | Omitted value falls back to `VAULT_ADDR`. Required; must be an `http(s)` URL. |
-| | `token` / `token_file` | Mutually exclusive. If neither is set, fall back to `VAULT_TOKEN`, then `~/.vault-token`. |
-| | `prefix` | Omitted value falls back to `VAULT_SSH_PREFIX`, then `secret/ssh`. Must include a KV mount. |
-| | `http_timeout` | Go duration string such as `5s`; default `5s`. Negative values are rejected. |
-| `static` | `file` | Omitted value falls back to `MICA_AUTH_FILE`, then `~/.remote_mcp/auth.yaml`. Missing files yield no candidates. |
+Unit tests inject fake `httptest` Vault servers, temporary JSON/YAML/file
+fixtures, temporary runtime config files and custom `ConfigEnv.HTTPClient`
+directly. `auth.ParseConfig`, `auth.BuildRegistry`, `auth.LoadRegistryFromFile`
+and `auth.DefaultRegistry` are the main constructors; providers never discover
+config or environment themselves.
 
-Explicit config values take precedence over environment fallbacks. `~/` paths
-in `file` and `token_file` are expanded against the home directory. Vault
-`token_file` read errors and empty token files fail startup for an explicitly
-configured Vault provider.
+## Native OpenSSH and askpass
 
-## Providers and order
+The built-in `ssh_config` candidate leaves config, keys, agent and proxy
+behavior to `ssh`. Native targets need only `~/.ssh/config` and no credential
+entry if they use the default chain containing `ssh_config`.
 
-The built-in default chain (used when no runtime config file exists) starts
-with `ssh_config`, which is faithful OpenSSH behavior: config `User`,
-`IdentityFile`, `IdentitiesOnly`, ssh-agent, `ProxyJump`, `known_hosts`,
-`keyboard-interactive` and so on. The system `ssh` binary does the work.
-
-Next is an optional `vault` provider, a thin HashiCorp Vault KV v2 lookup. It
-is included by default when `VAULT_ADDR` and a token are configured, and is
-skipped silently when unavailable. Last is an optional `static` provider
-backed by a local file for lab stands and hardcoded credentials. A runtime auth
-config can reorder, disable or reconfigure any of these providers for the
-session.
-
-The exact fallback policy is still in `open-questions.md`. The proposed default
-is to try the faithful `ssh_config` attempt first and fall back to Vault or
-static after failure, or earlier when explicitly requested through
-`preferred_auth` or per-target policy. Vault and static candidates may specify
-a different `user`, which allows retries across OS images with different
-default accounts.
-
-## Configuration ownership
-
-The composition root decides where configuration comes from; providers only
-receive resolved settings from the runtime auth config or environment fallback.
-
-- Native OpenSSH (`ssh_config`) uses `~/.ssh/config` (or the config passed via
-  `--config`). `Host`, `User`, `IdentityFile`, `ProxyJump`, `known_hosts` and
-  agent behavior stay in OpenSSH config. Native auth requires no entry in
-  `~/.remote_mcp/auth.yaml`.
-- Vault (`vault`) reads its resolved `addr`, `token`/`token_file`, `prefix` and
-  `http_timeout` from the runtime auth config, with `VAULT_ADDR`,
-  `VAULT_TOKEN`/`~/.vault-token` and `VAULT_SSH_PREFIX` as fallbacks when
-  fields are omitted. Secrets live in Vault KV v2 at `<prefix>/<alias>`. The
-  provider receives the resolved address, token, prefix and HTTP client through
-  `VaultConfig`.
-- Static (`static`) plaintext credentials are manually maintained in
-  `~/.remote_mcp/auth.yaml` (mode `0600`) or a configured/`MICA_AUTH_FILE`
-  path. The composition root resolves the path from the runtime auth config and
-  passes it to `StaticProvider`.
-
-If Vault is not configured or unreachable, its provider yields no candidates.
-A missing static file likewise yields no candidates.
-
-## Vault provider
-
-Only Vault KV v2 is used, with no hard dependency on a heavy SDK. A small HTTP
-client is enough. The provider is configured through injected `VaultConfig`
-values (`Addr`, `Token`, `Prefix`, `HTTPClient`); it does not read
-`VAULT_*` variables itself. `VAULT_NAMESPACE` is not implemented yet. If the
-address or token is missing, or Vault is unreachable, the provider is skipped.
-
-The path convention is `VAULT_SSH_PREFIX/<alias>`, where `VAULT_SSH_PREFIX`
-defaults to `secret/ssh`. Accepted secret shapes are flexible:
-
-```json
-{
-  "credentials": [
-    { "user": "admin", "password": "s3cr3t", "sudo_password": "s3cr3t" },
-    { "user": "root", "password": "another" }
-  ]
-}
-```
-
-A single credential object without the `credentials` list is also accepted.
-Supported fields per entry are `user` or `login` (required), `password` for
-password auth and default sudo password, `private_key` for PEM or OpenSSH
-private key data, and `sudo_password` to override the password for sudo.
-
-KV v2 means the HTTP API path contains `/data/data/...` and the client must
-unwrap `data.data`. No assumption is made about "peer auth" beyond using
-whatever token or agent the user already has in the environment. Specific
-Vault auth methods are still an open question.
-
-## Static provider
-
-The static file is `~/.remote_mcp/auth.yaml` (or `MICA_AUTH_FILE`) with mode
-`0600` and the same credential shapes as Vault. It is manually maintained and
-passed to `StaticProvider` as an injected path. A missing file is fine. It is
-the last fallback for isolated lab stands, and native `ssh_config` targets do
-not need an entry here.
-
-## OpenSSH password fallback with askpass
-
-Vault and static password credentials cannot be fed to normal `ssh` through
-stdin. OpenSSH askpass is used instead. The server sets
+Password credentials cannot be fed to normal `ssh` through stdin. OpenSSH
+askpass is used instead. The server sets
 `SSH_ASKPASS=<path to this binary in askpass mode>` and
 `SSH_ASKPASS_REQUIRE=force`. The latter requires OpenSSH 8.4 or newer, which is
 documented as a requirement.
@@ -212,6 +215,38 @@ Key-only attempts run with `BatchMode=yes`, so ssh fails fast instead of waiting
 for a human terminal. Host key checking itself remains governed by native
 config options, including lab stands configured with
 `StrictHostKeyChecking no` and `UserKnownHostsFile /dev/null`.
+
+## Retry and preferred_auth
+
+The manager tries resolved candidates in order. Each failed candidate records
+`source` (credential name), optional `user`, error code and message in the
+`auth_failed` details. Re-listing the same credential name in a target chain or
+default chain deliberately repeats that attempt. Multiple candidates from
+different users support retries across OS images with different default
+accounts; when a session succeeds, sudo resolution still scans the whole
+resolved chain for a matching username's `sudo_password` (or password fallback)
+so a native `ssh_config` login can use sudo credentials supplied by another
+credential in the chain.
+
+`preferred_auth` on `ssh_connect` reorders matching candidates to the front. A
+value matches a credential name or a credential type. If no resolved
+candidate matches, the call fails with `invalid_argument` rather than silently
+ignoring the preference.
+
+## Vault notes
+
+Only Vault KV v2/v1 HTTP API reads are implemented, with no heavy SDK
+dependency. The source is configured through injected values (`address`,
+`token`/`token_file`, `mount`, `version`, `http_timeout`, and an injected
+`http.Client`); it never reads `VAULT_*` variables itself. `VAULT_NAMESPACE` is
+not implemented.
+
+The path is credential-defined, commonly `ssh/{alias}`, with `{alias}`
+replaced by the target alias at resolution time and each path segment URL
+escaped. Field objects `{path, selector}` can read login and secret material
+from different paths. Missing paths, HTTP failures, invalid JSON or missing
+selectors simply yield no candidate for that credential so later credentials
+can still succeed.
 
 ## Sudo handling
 

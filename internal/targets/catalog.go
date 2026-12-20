@@ -21,6 +21,7 @@ type Profile struct {
 	Alias               string   `json:"alias"`
 	Description         *string  `json:"description"`
 	Tags                []string `json:"tags"`
+	AuthChain           []string `json:"auth_chain"`
 	Hostname            string   `json:"hostname"`
 	User                string   `json:"user"`
 	Port                uint32   `json:"port"`
@@ -55,6 +56,16 @@ func NewCatalog(configPath string, explicit bool) *Catalog {
 	}
 }
 
+func validAlias(alias string) bool {
+	if alias == "" || strings.HasPrefix(alias, "-") {
+		return false
+	}
+	if strings.ContainsAny(alias, "/\\\x00\r\n\t ") || strings.Contains(alias, "..") {
+		return false
+	}
+	return true
+}
+
 func (c *Catalog) List(ctx context.Context, tag string) ([]Profile, error) {
 	parsed, err := sshconfig.ParseFile(c.ConfigPath)
 	if err != nil {
@@ -68,6 +79,9 @@ func (c *Catalog) List(ctx context.Context, tag string) ([]Profile, error) {
 
 	out := make([]Profile, 0, len(aliases))
 	for _, alias := range aliases {
+		if !validAlias(alias) {
+			continue
+		}
 		d := parsed.Allowed[alias]
 		if tag != "" && !hasTag(d.Tags, tag) {
 			continue
@@ -77,6 +91,7 @@ func (c *Catalog) List(ctx context.Context, tag string) ([]Profile, error) {
 			profile = Profile{
 				Alias:               alias,
 				Tags:                nonNil(d.Tags),
+				AuthChain:           nonNil(d.Auth),
 				Hostname:            alias,
 				Port:                22,
 				HostKeyVerification: "unknown",
@@ -94,13 +109,16 @@ func (c *Catalog) List(ctx context.Context, tag string) ([]Profile, error) {
 		if profile.Tags == nil {
 			profile.Tags = []string{}
 		}
+		if profile.AuthChain == nil {
+			profile.AuthChain = []string{}
+		}
 		out = append(out, profile)
 	}
 	return out, nil
 }
 
 func (c *Catalog) Lookup(ctx context.Context, alias string) (Profile, error) {
-	if alias == "" || strings.HasPrefix(alias, "-") {
+	if !validAlias(alias) {
 		return Profile{}, toolerr.New("target_not_found", "target alias is empty or invalid")
 	}
 	parsed, err := sshconfig.ParseFile(c.ConfigPath)
@@ -123,6 +141,9 @@ func (c *Catalog) Lookup(ctx context.Context, alias string) (Profile, error) {
 	}
 	if profile.Tags == nil {
 		profile.Tags = []string{}
+	}
+	if profile.AuthChain == nil {
+		profile.AuthChain = []string{}
 	}
 	return profile, nil
 }
@@ -205,6 +226,7 @@ func (c *Catalog) resolve(ctx context.Context, alias string, d sshconfig.Directi
 	profile := Profile{
 		Alias:               alias,
 		Tags:                nonNil(d.Tags),
+		AuthChain:           nonNil(d.Auth),
 		Hostname:            hostname,
 		User:                first("user"),
 		Port:                port,

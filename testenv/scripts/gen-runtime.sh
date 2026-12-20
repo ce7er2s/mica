@@ -13,8 +13,8 @@ fi
 
 rm -rf "$RUNTIME_DIR/keys" "$RUNTIME_DIR/hostkeys" "$RUNTIME_DIR/passwords"
 rm -f "$RUNTIME_DIR/ssh_config" "$RUNTIME_DIR/known_hosts" "$RUNTIME_DIR/known_hosts_mismatch" \
-      "$RUNTIME_DIR/auth.yaml" "$RUNTIME_DIR/vault_secrets.json" "$RUNTIME_DIR/vault_token" \
-      "$RUNTIME_DIR/env.sh" "$RUNTIME_DIR/READY"
+      "$RUNTIME_DIR/auth.yaml" "$RUNTIME_DIR/auth-config.yaml" "$RUNTIME_DIR/vault_secrets.json" \
+      "$RUNTIME_DIR/vault_token" "$RUNTIME_DIR/env.sh" "$RUNTIME_DIR/READY"
 
 mkdir -p "$RUNTIME_DIR/keys" "$RUNTIME_DIR/hostkeys" "$RUNTIME_DIR/passwords"
 
@@ -77,36 +77,36 @@ lab-debian:
   credentials:
     - user: keyuser
       private_key_path: /runtime/keys/id_ed25519
-      sudo_password: ${keyuser_pw}
+      sudo_password: "${keyuser_pw}"
 lab-alpine:
   credentials:
     - user: keyuser
-      password: ${keyuser_pw}
-      sudo_password: ${keyuser_pw}
+      password: "${keyuser_pw}"
+      sudo_password: "${keyuser_pw}"
 lab-static:
   credentials:
     - user: ghost
-      password: ${ghost_pw}
+      password: "${ghost_pw}"
     - user: pwuser
-      password: ${pwuser_pw}
-      sudo_password: ${pwuser_pw}
+      password: "${pwuser_pw}"
+      sudo_password: "${pwuser_pw}"
 lab-badsudo:
   credentials:
     - user: ghost
-      password: ${ghost_pw}
+      password: "${ghost_pw}"
     - user: pwuser
-      password: ${pwuser_pw}
-      sudo_password: ${wrong_sudo}
+      password: "${pwuser_pw}"
+      sudo_password: "${wrong_sudo}"
 lab-nopass:
   credentials:
     - user: nopass
       private_key_path: /runtime/keys/id_ed25519
-      sudo_password: ${nopass_pw}
+      sudo_password: "${nopass_pw}"
 lab-tty:
   credentials:
     - user: ttyuser
       private_key_path: /runtime/keys/id_ed25519
-      sudo_password: ${ttyuser_pw}
+      sudo_password: "${ttyuser_pw}"
 EOF
 chmod 600 "$RUNTIME_DIR/auth.yaml"
 
@@ -125,11 +125,11 @@ chmod 600 "$RUNTIME_DIR/vault_secrets.json"
 cp /usr/local/share/testenv/ssh_config "$RUNTIME_DIR/ssh_config"
 chmod 644 "$RUNTIME_DIR/ssh_config"
 
+cp /usr/local/share/testenv/auth-config.yaml "$RUNTIME_DIR/auth-config.yaml"
+chmod 644 "$RUNTIME_DIR/auth-config.yaml"
+
 cat > "$RUNTIME_DIR/env.sh" <<EOF
-export MICA_AUTH_FILE=/runtime/auth.yaml
-export VAULT_ADDR=http://vault-mock:8200
-export VAULT_SSH_PREFIX=secret/ssh
-export VAULT_TOKEN=${vault_token}
+export MICA_AUTH_CONFIG=/runtime/auth-config.yaml
 export MICA_SSH_CONFIG=/runtime/ssh_config
 EOF
 chmod 600 "$RUNTIME_DIR/env.sh"

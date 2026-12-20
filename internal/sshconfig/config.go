@@ -14,6 +14,7 @@ type Directive struct {
 	Tags     []string
 	Desc     *string
 	Transfer string
+	Auth     []string
 }
 
 type Result struct {
@@ -238,6 +239,15 @@ func parseDirective(rest string, d *Directive) {
 			case "auto", "sftp", "stream":
 				d.Transfer = strings.ToLower(val)
 			}
+		case "auth":
+			var names []string
+			for _, name := range strings.Split(val, ",") {
+				name = strings.TrimSpace(name)
+				if name != "" {
+					names = append(names, name)
+				}
+			}
+			d.Auth = names
 		}
 	}
 }
@@ -312,6 +322,7 @@ func copyDirective(d Directive) Directive {
 		Allow:    d.Allow,
 		Tags:     append([]string(nil), d.Tags...),
 		Transfer: d.Transfer,
+		Auth:     append([]string(nil), d.Auth...),
 	}
 	if d.Desc != nil {
 		v := *d.Desc

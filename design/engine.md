@@ -105,23 +105,24 @@ candidates, not for key-only attempts.
 
 ## Credential provider wiring
 
-`internal/auth` defines a `Provider` interface (`Name` plus candidate
-resolution) with native `ssh_config`, Vault KV v2 and static-file
-implementations. An `auth.Chain` concatenates candidates from an explicitly
-injected ordered provider list; the session manager accepts it through
-`ManagerConfig.AuthChain` and neither reads auth environment variables nor
-hardcodes provider order.
+`internal/auth` defines shared `vault`, `json` and `yaml` sources plus
+credential providers for `ssh_config`, `vault`, `json`, `yaml`, `file`,
+`plaintext` and `privkey`. Credentials are named definitions; an
+`auth.Registry` resolves the target's `auth=` chain or the configured
+`default` chain into candidates through an explicitly injected registry. The
+session manager accepts the registry through `ManagerConfig.AuthRegistry` plus
+an optional loader callback, and neither reads auth environment variables nor
+hardcodes credential order or config paths.
 
 The composition root is `cmd/mica-mcp/main.go`. It loads the runtime auth
-provider config selected by `-auth-config`, `MICA_AUTH_CONFIG` or the default
-`~/.remote_mcp/auth-config.yaml`, constructs the configured ordered providers
-and injects the chain into the session manager. Provider settings not present
-in the config file fall back to `VAULT_ADDR`, `VAULT_TOKEN` or
-`~/.vault-token`, `VAULT_SSH_PREFIX`, and `MICA_AUTH_FILE` or
-`~/.remote_mcp/auth.yaml`. When no config file exists, the default order is
-`ssh_config`, then `vault` when configured, then `static`. Native targets need
-only `~/.ssh/config`; Vault secrets stay in Vault KV v2; static plaintext
-credentials are optional and local.
+config selected by `-auth-config`, `MICA_AUTH_CONFIG` or the default
+`~/.remote_mcp/auth-config.yaml`, constructs the registry and injects it into
+the session manager, with a loader for per-connect reload. When no config file
+exists, the built-in fallback keeps native `ssh_config`, then legacy
+env-based Vault when `VAULT_ADDR` and a token are configured, then the legacy
+static YAML map file from `MICA_AUTH_FILE` or `~/.remote_mcp/auth.yaml`. Native
+targets need only `~/.ssh/config`; Vault secrets stay in Vault KV v1/v2; JSON,
+YAML, file, plaintext and private-key credentials are optional and local.
 
 ## Config parsing and effective config
 

@@ -13,7 +13,7 @@ import (
 	"github.com/ce7er2s/mica/internal/auth"
 )
 
-func TestBuildAuthChainFromEnv(t *testing.T) {
+func TestBuildAuthRegistryFromEnv(t *testing.T) {
 	var gotPath, gotToken string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -39,32 +39,29 @@ func TestBuildAuthChainFromEnv(t *testing.T) {
 	t.Setenv("MICA_AUTH_FILE", authFile)
 	t.Setenv("MICA_AUTH_CONFIG", "")
 
-	chain, err := buildAuthChain("")
+	registry, err := buildAuthRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	providers := chain.Providers()
-	if len(providers) != 3 {
-		t.Fatalf("expected 3 providers, got %#v", providers)
-	}
-	wantNames := []string{auth.SourceSSHConfig, auth.SourceVault, auth.SourceStatic}
-	for i, name := range wantNames {
-		if providers[i].Name() != name {
-			t.Fatalf("provider %d = %q, want %q", i, providers[i].Name(), name)
-		}
+	wantNames := []string{"ssh_config", "vault", "static"}
+	if got := strings.Join(registry.CredentialNames(), ","); got != strings.Join(wantNames, ",") {
+		t.Fatalf("credential names = %q, want %v", got, wantNames)
 	}
 
-	creds := chain.Candidates(context.Background(), "lab-1")
+	creds, err := registry.Candidates(context.Background(), "lab-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(creds) != 3 {
 		t.Fatalf("expected 3 candidates, got %#v", creds)
 	}
-	if creds[0].Source != auth.SourceSSHConfig || creds[0].AuthMethod != auth.AuthMethodSSHConfig {
+	if creds[0].Name != "ssh_config" || creds[0].AuthMethod != auth.AuthMethodSSHConfig {
 		t.Fatalf("unexpected native candidate: %#v", creds[0])
 	}
-	if creds[1].Source != auth.SourceVault || creds[1].User != "vaultuser" || creds[1].Password != "vp" {
+	if creds[1].Name != "vault" || creds[1].User != "vaultuser" || creds[1].Password != "vp" {
 		t.Fatalf("unexpected vault candidate: %#v", creds[1])
 	}
-	if creds[2].Source != auth.SourceStatic || creds[2].User != "staticuser" || creds[2].Password != "sp" {
+	if creds[2].Name != "static" || creds[2].User != "staticuser" || creds[2].Password != "sp" {
 		t.Fatalf("unexpected static candidate: %#v", creds[2])
 	}
 	if gotPath != "/v1/secret/data/ssh/lab-1" || gotToken != "tok" {
@@ -72,7 +69,7 @@ func TestBuildAuthChainFromEnv(t *testing.T) {
 	}
 }
 
-func TestBuildAuthChainReadsVaultTokenFile(t *testing.T) {
+func TestBuildAuthRegistryReadsVaultTokenFile(t *testing.T) {
 	var gotToken string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotToken = r.Header.Get("X-Vault-Token")
@@ -96,15 +93,18 @@ func TestBuildAuthChainReadsVaultTokenFile(t *testing.T) {
 	t.Setenv("MICA_AUTH_FILE", filepath.Join(home, "missing.yaml"))
 	t.Setenv("MICA_AUTH_CONFIG", "")
 
-	chain, err := buildAuthChain("")
+	registry, err := buildAuthRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	creds := chain.Candidates(context.Background(), "lab-1")
+	creds, err := registry.Candidates(context.Background(), "lab-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(creds) != 2 {
 		t.Fatalf("expected native and vault candidates, got %#v", creds)
 	}
-	if creds[1].Source != auth.SourceVault || creds[1].User != "vaultuser" {
+	if creds[1].Name != "vault" || creds[1].User != "vaultuser" {
 		t.Fatalf("unexpected vault candidate: %#v", creds[1])
 	}
 	if gotToken != "filetoken" {
@@ -123,28 +123,31 @@ func writeMainTestFile(t *testing.T, path, content string) string {
 	return path
 }
 
-func providerNames(chain *auth.Chain) []string {
-	var names []string
-	for _, p := range chain.Providers() {
-		names = append(names, p.Name())
-	}
-	return names
-}
-
-func TestBuildAuthChainRuntimeConfigSelection(t *testing.T) {
+func TestBuildAuthRegistryRuntimeConfigSelection(t *testing.T) {
 	home := t.TempDir()
-	creds := writeMainTestFile(t, filepath.Join(home, "creds.yaml"), "lab-1:\n  user: staticuser\n  password: sp\n")
-	writeMainTestFile(t, filepath.Join(home, ".remote_mcp", "auth-config.yaml"), `providers:
-  - type: static
-    file: `+creds+`
+	writeMainTestFile(t, filepath.Join(home, ".remote_mcp", "auth-config.yaml"), `version: 1
+credentials:
+  - name: default-cred
+    type: plaintext
+    username: defaultuser
+    password: dp
+default: [default-cred]
 `)
-	envConfig := writeMainTestFile(t, filepath.Join(home, "env-config.yaml"), `providers:
-  - type: ssh_config
-  - type: static
-    file: `+creds+`
+	envConfig := writeMainTestFile(t, filepath.Join(home, "env-config.yaml"), `version: 1
+credentials:
+  - name: native
+    type: ssh_config
+  - name: env-cred
+    type: plaintext
+    username: envuser
+    password: ep
+default: [native, env-cred]
 `)
-	flagConfig := writeMainTestFile(t, filepath.Join(home, "flag-config.yaml"), `providers:
-  - type: ssh_config
+	flagConfig := writeMainTestFile(t, filepath.Join(home, "flag-config.yaml"), `version: 1
+credentials:
+  - name: native
+    type: ssh_config
+default: [native]
 `)
 
 	t.Setenv("HOME", home)
@@ -153,33 +156,33 @@ func TestBuildAuthChainRuntimeConfigSelection(t *testing.T) {
 	t.Setenv("VAULT_ADDR", "")
 	t.Setenv("VAULT_TOKEN", "")
 
-	chain, err := buildAuthChain("")
+	registry, err := buildAuthRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceStatic {
-		t.Fatalf("default path providers = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "default-cred" {
+		t.Fatalf("default path credentials = %q", got)
 	}
 
 	t.Setenv("MICA_AUTH_CONFIG", envConfig)
-	chain, err = buildAuthChain("")
+	registry, err = buildAuthRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceSSHConfig+","+auth.SourceStatic {
-		t.Fatalf("env path providers = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "native,env-cred" {
+		t.Fatalf("env path credentials = %q", got)
 	}
 
-	chain, err = buildAuthChain(flagConfig)
+	registry, err = buildAuthRegistry(flagConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceSSHConfig {
-		t.Fatalf("flag path providers = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "native" {
+		t.Fatalf("flag path credentials = %q", got)
 	}
 }
 
-func TestBuildAuthChainRuntimeConfigChangesProviders(t *testing.T) {
+func TestBuildAuthRegistryRuntimeConfigChangesCredentials(t *testing.T) {
 	var gotPath, gotToken string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -190,16 +193,28 @@ func TestBuildAuthChainRuntimeConfigChangesProviders(t *testing.T) {
 	defer srv.Close()
 
 	home := t.TempDir()
-	creds := writeMainTestFile(t, filepath.Join(home, "creds.yaml"), "lab-1:\n  user: staticuser\n  password: sp\n")
-	configPath := writeMainTestFile(t, filepath.Join(home, "custom.yaml"), `providers:
-  - type: static
-    file: `+creds+`
-  - type: vault
-    addr: `+srv.URL+`
+	configPath := writeMainTestFile(t, filepath.Join(home, "custom.yaml"), `version: 1
+sources:
+  vault-main:
+    type: vault
+    address: `+srv.URL+`
     token: configtok
-    prefix: custommount/team
+    mount: custommount
     http_timeout: 3s
-  - type: ssh_config
+credentials:
+  - name: static-cred
+    type: plaintext
+    username: staticuser
+    password: sp
+  - name: vault-cred
+    type: vault
+    source: vault-main
+    path: team/{alias}
+    username: .user
+    password: .password
+  - name: native
+    type: ssh_config
+default: [static-cred, vault-cred, native]
 `)
 
 	t.Setenv("HOME", home)
@@ -208,43 +223,97 @@ func TestBuildAuthChainRuntimeConfigChangesProviders(t *testing.T) {
 	t.Setenv("VAULT_TOKEN", "envtok")
 	t.Setenv("VAULT_SSH_PREFIX", "secret/env")
 
-	chain, err := buildAuthChain(configPath)
+	registry, err := buildAuthRegistry(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceStatic+","+auth.SourceVault+","+auth.SourceSSHConfig {
-		t.Fatalf("configured providers = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "static-cred,vault-cred,native" {
+		t.Fatalf("configured credentials = %q", got)
 	}
-	credsOut := chain.Candidates(context.Background(), "lab-1")
-	if len(credsOut) != 3 {
-		t.Fatalf("expected 3 candidates, got %#v", credsOut)
+	creds, err := registry.Candidates(context.Background(), "lab-1", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if credsOut[0].Source != auth.SourceStatic || credsOut[0].User != "staticuser" {
-		t.Fatalf("unexpected static candidate: %#v", credsOut[0])
+	if len(creds) != 3 {
+		t.Fatalf("expected 3 candidates, got %#v", creds)
 	}
-	if credsOut[1].Source != auth.SourceVault || credsOut[1].User != "vaultuser" {
-		t.Fatalf("unexpected vault candidate: %#v", credsOut[1])
+	if creds[0].Name != "static-cred" || creds[0].User != "staticuser" {
+		t.Fatalf("unexpected static candidate: %#v", creds[0])
 	}
-	if credsOut[2].Source != auth.SourceSSHConfig {
-		t.Fatalf("unexpected native candidate: %#v", credsOut[2])
+	if creds[1].Name != "vault-cred" || creds[1].User != "vaultuser" {
+		t.Fatalf("unexpected vault candidate: %#v", creds[1])
+	}
+	if creds[2].Name != "native" {
+		t.Fatalf("unexpected native candidate: %#v", creds[2])
 	}
 	if gotPath != "/v1/custommount/data/team/lab-1" || gotToken != "configtok" {
 		t.Fatalf("unexpected vault request path=%q token=%q", gotPath, gotToken)
 	}
 
-	disabledConfig := writeMainTestFile(t, filepath.Join(home, "native-only.yaml"), `providers:
-  - type: ssh_config
+	nativeOnly := writeMainTestFile(t, filepath.Join(home, "native-only.yaml"), `version: 1
+credentials:
+  - name: native
+    type: ssh_config
+default: [native]
 `)
-	chain, err = buildAuthChain(disabledConfig)
+	registry, err = buildAuthRegistry(nativeOnly)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceSSHConfig {
-		t.Fatalf("disabled providers = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "native" {
+		t.Fatalf("native-only credentials = %q", got)
 	}
 }
 
-func TestBuildAuthChainInvalidRuntimeConfig(t *testing.T) {
+func TestBuildAuthRegistryReloadsFromFile(t *testing.T) {
+	home := t.TempDir()
+	configPath := writeMainTestFile(t, filepath.Join(home, "reload.yaml"), `version: 1
+credentials:
+  - name: only
+    type: plaintext
+    username: alice
+    password: a
+default: [only]
+`)
+	t.Setenv("HOME", home)
+	t.Setenv("MICA_AUTH_CONFIG", "")
+	t.Setenv("VAULT_ADDR", "")
+	t.Setenv("VAULT_TOKEN", "")
+
+	registry, err := buildAuthRegistry(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := registry.Candidates(context.Background(), "host", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creds) != 1 || creds[0].User != "alice" {
+		t.Fatalf("unexpected initial candidates: %#v", creds)
+	}
+
+	writeMainTestFile(t, configPath, `version: 1
+credentials:
+  - name: only
+    type: plaintext
+    username: bob
+    password: b
+default: [only]
+`)
+	registry, err = buildAuthRegistry(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err = registry.Candidates(context.Background(), "host", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creds) != 1 || creds[0].User != "bob" {
+		t.Fatalf("unexpected reloaded candidates: %#v", creds)
+	}
+}
+
+func TestBuildAuthRegistryInvalidRuntimeConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("MICA_AUTH_CONFIG", "")
@@ -252,24 +321,39 @@ func TestBuildAuthChainInvalidRuntimeConfig(t *testing.T) {
 	t.Setenv("VAULT_ADDR", "")
 	t.Setenv("VAULT_TOKEN", "")
 
-	badConfig := writeMainTestFile(t, filepath.Join(home, "bad.yaml"), `providers:
-  - type: unknown_provider
+	badConfig := writeMainTestFile(t, filepath.Join(home, "bad.yaml"), `version: 1
+credentials:
+  - name: c
+    type: unknown_credential
 `)
-	if _, err := buildAuthChain(badConfig); err == nil || !strings.Contains(err.Error(), `unknown provider type "unknown_provider"`) {
+	if _, err := buildAuthRegistry(badConfig); err == nil || !strings.Contains(err.Error(), `unknown credential type "unknown_credential"`) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
+	oldFormat := writeMainTestFile(t, filepath.Join(home, "old.yaml"), `providers:
+  - type: ssh_config
+`)
+	if _, err := buildAuthRegistry(oldFormat); err == nil || !strings.Contains(err.Error(), "field providers not found") {
+		t.Fatalf("unexpected old format error: %v", err)
+	}
+
 	missing := filepath.Join(home, "missing.yaml")
-	if _, err := buildAuthChain(missing); err == nil || !strings.Contains(err.Error(), "read auth config") {
+	if _, err := buildAuthRegistry(missing); err == nil || !strings.Contains(err.Error(), "read auth config") {
 		t.Fatalf("unexpected error for missing flag config: %v", err)
 	}
 	t.Setenv("MICA_AUTH_CONFIG", missing)
-	if _, err := buildAuthChain(""); err == nil || !strings.Contains(err.Error(), "read auth config") {
+	if _, err := buildAuthRegistry(""); err == nil || !strings.Contains(err.Error(), "read auth config") {
 		t.Fatalf("unexpected error for missing env config: %v", err)
+	}
+
+	writeMainTestFile(t, filepath.Join(home, ".remote_mcp", "auth-config.yaml"), "version: 1\ncredentials: []\n")
+	t.Setenv("MICA_AUTH_CONFIG", "")
+	if _, err := buildAuthRegistry(""); err == nil || !strings.Contains(err.Error(), "credentials must not be empty") {
+		t.Fatalf("unexpected error for invalid default config: %v", err)
 	}
 }
 
-func TestBuildAuthChainDefaultsWithoutRuntimeConfig(t *testing.T) {
+func TestBuildAuthRegistryDefaultsWithoutRuntimeConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("MICA_AUTH_CONFIG", "")
@@ -277,11 +361,37 @@ func TestBuildAuthChainDefaultsWithoutRuntimeConfig(t *testing.T) {
 	t.Setenv("VAULT_ADDR", "")
 	t.Setenv("VAULT_TOKEN", "")
 
-	chain, err := buildAuthChain("")
+	registry, err := buildAuthRegistry("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(providerNames(chain), ","); got != auth.SourceSSHConfig+","+auth.SourceStatic {
-		t.Fatalf("default providers without config = %q", got)
+	if got := strings.Join(registry.CredentialNames(), ","); got != "ssh_config,static" {
+		t.Fatalf("default credentials without config = %q", got)
+	}
+}
+
+func TestBuildAuthRegistryExistingDefaultConfigWithMissingTokenFileFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MICA_AUTH_CONFIG", "")
+	t.Setenv("MICA_AUTH_FILE", "")
+	t.Setenv("VAULT_ADDR", "")
+	t.Setenv("VAULT_TOKEN", "")
+
+	writeMainTestFile(t, filepath.Join(home, ".remote_mcp", "auth-config.yaml"), `version: 1
+sources:
+  corp:
+    type: vault
+    address: http://127.0.0.1:8200
+    token_file: `+filepath.Join(home, "missing-token")+`
+credentials:
+  - name: native
+    type: ssh_config
+default: [native]
+`)
+	if _, err := buildAuthRegistry(""); err == nil {
+		t.Fatal("expected error for existing default config with missing token_file")
+	} else if !strings.Contains(err.Error(), "read token_file") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

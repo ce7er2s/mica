@@ -51,6 +51,7 @@ Result:
       "proxy_via": null,
       "host_key_verification": "disabled",
       "transfer_mode": "stream",
+      "auth_chain": [],
       "warnings": ["host_key_verification_disabled"]
     }
   ]
@@ -66,12 +67,14 @@ Arguments:
 ```
 {
   "alias": string,
-  "preferred_auth": "ssh_config" | "vault" | "static" | null
+  "preferred_auth": string | null
 }
 ```
 
-`preferred_auth` reorders or limits credential attempts; the exact policy is
-still open.
+`preferred_auth` is an optional credential name or credential type from the
+runtime auth config. Matching candidates are moved to the front of the
+attempt order; if no candidate for the target matches, the call fails with
+`invalid_argument` instead of silently ignoring the preference.
 
 Result:
 

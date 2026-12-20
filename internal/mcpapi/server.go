@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -115,7 +116,7 @@ func (a *API) listTargets(ctx context.Context, _ *mcp.CallToolRequest, in SshLis
 
 type SshConnectInput struct {
 	Alias         string  `json:"alias" jsonschema:"target alias from ssh_list_targets"`
-	PreferredAuth *string `json:"preferred_auth,omitempty" jsonschema:"optional preferred auth source: ssh_config, vault or static"`
+	PreferredAuth *string `json:"preferred_auth,omitempty" jsonschema:"optional preferred credential name or type"`
 }
 
 type SshConnectOutput struct {
@@ -129,13 +130,8 @@ type SshConnectOutput struct {
 
 func (a *API) connect(ctx context.Context, _ *mcp.CallToolRequest, in SshConnectInput) (*mcp.CallToolResult, any, error) {
 	preferred := ""
-	if in.PreferredAuth != nil && *in.PreferredAuth != "" {
-		switch *in.PreferredAuth {
-		case "ssh_config", "vault", "static":
-			preferred = *in.PreferredAuth
-		default:
-			return errorResult(toolerr.Newf("invalid_argument", "unknown preferred_auth %q", *in.PreferredAuth))
-		}
+	if in.PreferredAuth != nil {
+		preferred = strings.TrimSpace(*in.PreferredAuth)
 	}
 	profile, err := a.catalog.Lookup(ctx, in.Alias)
 	if err != nil {

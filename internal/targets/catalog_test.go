@@ -19,7 +19,7 @@ func TestCatalogListAndLookup(t *testing.T) {
 	path := filepath.Join(dir, "config")
 	cfg := `
 Host lab-1
-    # @mcp allow tags=lab desc="Lab one"
+    # @mcp allow tags=lab desc="Lab one" auth=vault-cred,static-cred
     HostName 10.0.0.1
     User root
     Port 2222
@@ -53,6 +53,9 @@ Host hidden
 	}
 	if len(p.Warnings) == 0 || p.Warnings[0] != "host_key_verification_disabled" {
 		t.Fatalf("expected warning, got %#v", p.Warnings)
+	}
+	if len(p.AuthChain) != 2 || p.AuthChain[0] != "vault-cred" || p.AuthChain[1] != "static-cred" {
+		t.Fatalf("unexpected auth chain: %#v", p.AuthChain)
 	}
 
 	if _, err := c.Lookup(ctx, "hidden"); err == nil {
@@ -111,5 +114,44 @@ Host strict-host
 	}
 	if list[0].Warnings == nil || len(list[0].Warnings) != 0 {
 		t.Fatalf("expected non-nil empty warnings, got %#v", list[0].Warnings)
+	}
+}
+
+func TestCatalogRejectsUnsafeAliases(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh not installed")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	cfg := `
+Host safe-host
+    # @mcp allow tags=lab
+    HostName 10.0.0.1
+    User root
+
+Host bad/../host
+    # @mcp allow tags=lab
+    HostName 10.0.0.2
+    User root
+`
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCatalog(path, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list, err := c.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list {
+		if p.Alias == "bad/../host" {
+			t.Fatalf("unsafe alias was listed: %#v", p)
+		}
+	}
+	if _, err := c.Lookup(ctx, "bad/../host"); err == nil {
+		t.Fatal("expected unsafe alias lookup to fail")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "target_not_found" {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

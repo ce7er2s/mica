@@ -109,3 +109,36 @@ Host dup-box
 		t.Fatal("expected duplicate warning")
 	}
 }
+
+func TestParseAuthDirective(t *testing.T) {
+	path := writeConfig(t, `
+Host lab-auth-1
+    # @mcp allow tags=lab desc="Auth chain target" transfer=stream auth=vault-cred,static-cred
+    HostName 10.0.0.70
+    User deploy
+
+Host lab-auth-2
+    # @mcp allow tags=lab auth=first
+    # @mcp allow auth=second,third
+    HostName 10.0.0.71
+    User deploy
+`)
+	res, err := ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := res.Allowed["lab-auth-1"]
+	if !ok {
+		t.Fatal("expected lab-auth-1 allowed")
+	}
+	if len(d.Auth) != 2 || d.Auth[0] != "vault-cred" || d.Auth[1] != "static-cred" {
+		t.Fatalf("unexpected auth chain: %#v", d.Auth)
+	}
+	if !d.Allow || d.Transfer != "stream" || len(d.Tags) != 1 || d.Tags[0] != "lab" {
+		t.Fatalf("other directive fields must be preserved: %#v", d)
+	}
+	d2 := res.Allowed["lab-auth-2"]
+	if len(d2.Auth) != 2 || d2.Auth[0] != "second" || d2.Auth[1] != "third" {
+		t.Fatalf("last auth directive should win: %#v", d2.Auth)
+	}
+}
