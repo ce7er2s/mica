@@ -99,6 +99,9 @@ selected by a pattern.
 
 ## Caveats and guards
 
+Remote paths support `~` / `~/...` expansion and relative paths resolve against
+the session `cwd`.
+
 Uploads and downloads are streamed with size limits; giant buffers are not kept
 in memory.
 

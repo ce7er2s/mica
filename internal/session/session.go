@@ -54,6 +54,7 @@ type Session struct {
 
 	mu             sync.Mutex
 	cwd            string
+	remoteHome     string
 	env            map[string]string
 	isRoot         *bool
 	capabilities   Capabilities

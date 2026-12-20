@@ -1,0 +1,44 @@
+package session
+
+import (
+	"context"
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestRemoteTildeExpansion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	s := fakeSSHSession(t, "stream")
+
+	content := "tilde-content"
+	res, err := s.Upload(ctx, UploadRequest{RemotePath: "~/tilde.txt", Content: &content, Transfer: strPtr("stream")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(home, "tilde.txt")
+	if res.RemotePath != wantPath {
+		t.Fatalf("remote path = %q, want %q", res.RemotePath, wantPath)
+	}
+	got, err := os.ReadFile(wantPath)
+	if err != nil || string(got) != content {
+		t.Fatalf("unexpected uploaded tilde content: %q err=%v", got, err)
+	}
+
+	resD, err := s.Download(ctx, DownloadRequest{RemotePath: "~/tilde.txt", Transfer: strPtr("stream")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resD.ContentBase64 == nil {
+		t.Fatalf("expected inline content: %#v", resD)
+	}
+	decoded, _ := base64.StdEncoding.DecodeString(*resD.ContentBase64)
+	if string(decoded) != content {
+		t.Fatalf("downloaded tilde content = %q", decoded)
+	}
+}

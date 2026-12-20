@@ -144,7 +144,10 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 		mode = *req.Mode
 	}
 
-	destBase := s.resolveRemotePathLocked(req.RemotePath)
+	destBase, err := s.resolveRemotePathLocked(ctx, req.RemotePath)
+	if err != nil {
+		return UploadResult{}, err
+	}
 	kind, err := s.remoteStatLocked(ctx, destBase)
 	if err != nil {
 		return UploadResult{}, err
@@ -364,7 +367,11 @@ func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadRe
 		resolvedInput string
 	)
 	if strings.ContainsAny(req.RemotePath, "*?[") {
-		resolvedInput = s.resolveRemotePathLocked(req.RemotePath)
+		resolved, err := s.resolveRemotePathLocked(ctx, req.RemotePath)
+		if err != nil {
+			return DownloadResult{}, err
+		}
+		resolvedInput = resolved
 		found, err := s.expandRemoteGlobLocked(ctx, resolvedInput)
 		if err != nil {
 			return DownloadResult{}, err
@@ -374,7 +381,10 @@ func (s *Session) Download(ctx context.Context, req DownloadRequest) (DownloadRe
 		}
 		entries = found
 	} else {
-		src := s.resolveRemotePathLocked(req.RemotePath)
+		src, err := s.resolveRemotePathLocked(ctx, req.RemotePath)
+		if err != nil {
+			return DownloadResult{}, err
+		}
 		kind, err := s.remoteStatLocked(ctx, src)
 		if err != nil {
 			return DownloadResult{}, err
@@ -692,14 +702,54 @@ func (s *Session) effectiveTransfer(override *string) string {
 	return "auto"
 }
 
-func (s *Session) resolveRemotePathLocked(p string) string {
-	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") {
-		return p
+func (s *Session) remoteHomeLocked(ctx context.Context) (string, error) {
+	if s.remoteHome != "" {
+		return s.remoteHome, nil
+	}
+	var out, errBuf bytes.Buffer
+	code, timedOut, err := s.runRemoteLocked(ctx, "cd ~ && pwd", nil, &out, &errBuf, 30*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if timedOut {
+		return "", toolerr.New("exec_failed", "resolve remote home timed out")
+	}
+	if code == nil || *code != 0 {
+		return "", toolerr.WithDetails("exec_failed", "resolve remote home failed", map[string]any{"stderr": errBuf.String(), "exit_code": codeValue(code)})
+	}
+	home := strings.TrimSpace(out.String())
+	if home == "" || !strings.HasPrefix(home, "/") {
+		return "", toolerr.New("exec_failed", "remote home did not resolve to an absolute path")
+	}
+	s.remoteHome = home
+	return home, nil
+}
+
+func (s *Session) resolveRemotePathLocked(ctx context.Context, p string) (string, error) {
+	if p == "~" {
+		return s.remoteHomeLocked(ctx)
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, err := s.remoteHomeLocked(ctx)
+		if err != nil {
+			return "", err
+		}
+		rest := strings.TrimPrefix(p, "~/")
+		if rest == "" {
+			return home, nil
+		}
+		return path.Join(home, rest), nil
+	}
+	if strings.HasPrefix(p, "~") {
+		return "", toolerr.Newf("path_invalid", "remote path %q: ~user expansion is not supported", p)
+	}
+	if strings.HasPrefix(p, "/") {
+		return p, nil
 	}
 	if s.cwd != "" {
-		return path.Join(s.cwd, p)
+		return path.Join(s.cwd, p), nil
 	}
-	return p
+	return p, nil
 }
 
 func (s *Session) remoteStatLocked(ctx context.Context, p string) (byte, error) {
