@@ -13,7 +13,7 @@ import (
 	"github.com/ce7er2s/mica/internal/toolerr"
 )
 
-func TestRemoteTildeExpansion(t *testing.T) {
+func TestRemoteTildeExpansionAndRelativeCwd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	home := t.TempDir()
@@ -44,6 +44,28 @@ func TestRemoteTildeExpansion(t *testing.T) {
 	decoded, _ := base64.StdEncoding.DecodeString(*resD.ContentBase64)
 	if string(decoded) != content {
 		t.Fatalf("downloaded tilde content = %q", decoded)
+	}
+
+	work := filepath.Join(home, "work")
+	if err := os.MkdirAll(filepath.Join(work, "reltest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(ctx, ExecRequest{Command: "cd " + shellQuote(work)}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.Exec(ctx, ExecRequest{Cwd: strPtr("reltest"), Command: "pwd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ExitCode == nil || *out.ExitCode != 0 || strings.TrimSpace(out.Stdout) != filepath.Join(work, "reltest") {
+		t.Fatalf("relative cwd did not resolve from session cwd: %#v", out)
+	}
+	out, err = s.Exec(ctx, ExecRequest{Cwd: strPtr("~"), Command: "pwd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ExitCode == nil || *out.ExitCode != 0 || strings.TrimSpace(out.Stdout) != home {
+		t.Fatalf("cwd ~ did not expand to remote home: %#v", out)
 	}
 }
 

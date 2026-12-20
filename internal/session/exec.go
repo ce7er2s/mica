@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -97,7 +98,23 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 
 	startCwd := s.cwd
 	if req.Cwd != nil && *req.Cwd != "" {
-		startCwd = *req.Cwd
+		requested := *req.Cwd
+		switch {
+		case requested == "~" || strings.HasPrefix(requested, "~/"):
+			resolved, err := s.resolveRemotePathLocked(ctx, requested)
+			if err != nil {
+				return ExecResult{}, err
+			}
+			startCwd = resolved
+		case strings.HasPrefix(requested, "~"):
+			return ExecResult{}, toolerr.Newf("invalid_argument", "cwd %q: ~user expansion is not supported", requested)
+		case strings.HasPrefix(requested, "/"):
+			startCwd = requested
+		case startCwd != "":
+			startCwd = path.Join(startCwd, requested)
+		default:
+			startCwd = requested
+		}
 	}
 	mergedEnv := make(map[string]string, len(s.env)+len(req.Env))
 	for k, v := range s.env {

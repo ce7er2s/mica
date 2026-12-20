@@ -46,7 +46,8 @@ Session
 Initial `cwd` is null, meaning the remote login home. The first exec wrapper
 resolves and stores the absolute `cwd`. `ssh_exec` with an explicit `cwd`
 overrides the starting directory for that call, and the final directory is
-stored back.
+stored back. A relative `cwd` resolves against the current session `cwd`; `~`
+and `~/...` expand against the remote home directory.
 
 The server owns and reliably maintains both `cwd` and exported environment
 across exec calls in the same `session_id`. This is server-side session state,
