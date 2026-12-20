@@ -125,6 +125,31 @@ optional file.
 Decide CLI flags and environment variables for runtime directory, config path
 override, Vault prefix, TTLs and limits, useful for testing.
 
+## Planned cleanup: remove legacy no-config auth fallback
+
+The new strict config format is implemented (`sources` + `credentials` +
+`default`, with `auth=` overrides in ssh_config). One compatibility shim
+remains in `internal/auth/default.go` for the case where no auth config file
+exists at all:
+
+- `DefaultRegistry()` builds a chain of `ssh_config`, then legacy Vault
+  (`VAULT_ADDR`, `VAULT_TOKEN` or `~/.vault-token`, `VAULT_SSH_PREFIX`) and the
+  legacy YAML map file (`MICA_AUTH_FILE` or `~/.remote_mcp/auth.yaml`) with the
+  old `credentials[]` / `user` / `login` / `private_key` shape;
+- `legacyVaultProvider`, `legacyStaticProvider`,
+  `legacyCredentialsFromSecret` and `resolveEnvVault` implement this fallback.
+
+The old `providers:` config file format is already rejected; only the
+no-config env fallback remains. Planned removal:
+
+- migrate all remaining deployments/tests/testenv to explicit
+  `sources`/`credentials`/`default` configs;
+- delete the legacy providers and `VAULT_*`/`MICA_AUTH_FILE` auth fallbacks;
+- decide no-config behavior explicitly (proposal: only the built-in native
+  `ssh_config` credential, or fail startup requiring an auth config);
+- remove obsolete legacy helper/tests/docs while keeping askpass, key files and
+  sudo credential handling.
+
 ## Next steps
 
 Review and freeze `tools.md` and these decisions. Then turn tool, request and
