@@ -97,6 +97,14 @@ Semantics follow `cp`-style rules:
 The result reports `matched_count` so the agent can tell how many files were
 selected by a pattern.
 
+Multi-file transfers are not transactional, matching `scp`/`sftp` behavior:
+sources are transferred sequentially, and if a later source fails, files that
+were already transferred remain on the target. No rollback is attempted.
+Deterministic validation that can be done locally (invalid arguments, missing
+sources, unsupported directory in a multi-source selection) happens before the
+first transfer so an input-validation error does not cause partial side
+effects.
+
 ## Caveats and guards
 
 Archive extraction is staged in a fresh sibling temporary directory and then
