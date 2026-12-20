@@ -119,6 +119,9 @@ func (s *Session) Upload(ctx context.Context, req UploadRequest) (UploadResult, 
 			if err != nil {
 				return UploadResult{}, toolerr.WithDetails("local_io_error", "stat local path failed", map[string]any{"error": err.Error()})
 			}
+			if info.IsDir() && len(expanded) > 1 {
+				return UploadResult{}, toolerr.New("unsupported_argument_combination", "directory upload with multiple sources is not implemented yet")
+			}
 			if !info.IsDir() && !info.Mode().IsRegular() {
 				return UploadResult{}, toolerr.New("path_invalid", "local_path must select regular files or directories")
 			}

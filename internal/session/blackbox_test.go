@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ce7er2s/mica/internal/toolerr"
 )
 
 func TestRemoteTildeExpansion(t *testing.T) {
@@ -73,5 +75,37 @@ func TestExecEnvSnapshotSurvivesPathChange(t *testing.T) {
 	}
 	if res.Stdout != "/custom/bin|"+home {
 		t.Fatalf("environment snapshot was not preserved: %q", res.Stdout)
+	}
+}
+
+func TestUploadMultiWithDirectoryPrevalidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	base := t.TempDir()
+	src := filepath.Join(base, "mix")
+	if err := os.MkdirAll(filepath.Join(src, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "b.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remoteDir := filepath.Join(base, "remote-mix")
+	s := fakeSSHSession(t, "stream")
+	_, err := s.Upload(ctx, UploadRequest{
+		RemotePath: remoteDir,
+		LocalPath:  strPtr(filepath.Join(src, "*")),
+		Transfer:   strPtr("stream"),
+	})
+	if err == nil {
+		t.Fatal("expected unsupported_argument_combination")
+	}
+	if te, ok := toolerr.As(err); !ok || te.Code != "unsupported_argument_combination" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(remoteDir); !os.IsNotExist(err) {
+		t.Fatalf("partial upload created remote destination: err=%v", err)
 	}
 }
