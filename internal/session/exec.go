@@ -197,12 +197,14 @@ func (s *Session) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	res.Stderr = string(stderrHead)
 
 	if hadTrailer {
-		res.StatePersisted = true
 		if meta.cwd != "" {
 			s.cwd = meta.cwd
 		}
-		if meta.env != nil {
+		if meta.envOK {
 			s.env = meta.env
+			res.StatePersisted = meta.cwd != ""
+		} else {
+			res.StatePersisted = false
 		}
 	}
 
@@ -438,6 +440,7 @@ func randomToken() (string, error) {
 
 func buildExecScript(cwd string, env map[string]string, command, token string) string {
 	var b strings.Builder
+	b.WriteString("__mcp_env_bin=$(command -v env 2>/dev/null || true)\n")
 	if cwd != "" {
 		fmt.Fprintf(&b, "cd -- %s || exit 99\n", shellQuote(cwd))
 	}
@@ -457,12 +460,16 @@ func buildExecScript(cwd string, env map[string]string, command, token string) s
 	b.WriteString("__mcp_rc=$?\n")
 	fmt.Fprintf(&b, "printf '%%s\\n' %s\n", shellQuote("__MCP_BEGIN_"+token+"__"))
 	b.WriteString("pwd\n")
-	b.WriteString("if env -0 >/dev/null 2>&1; then\n")
-	b.WriteString("  printf 'ENV0\\n'\n")
-	b.WriteString("  env -0\n")
+	b.WriteString("if [ -n \"$__mcp_env_bin\" ]; then\n")
+	b.WriteString("  if \"$__mcp_env_bin\" -0 >/dev/null 2>&1; then\n")
+	b.WriteString("    printf 'ENV0\\n'\n")
+	b.WriteString("    \"$__mcp_env_bin\" -0\n")
+	b.WriteString("  else\n")
+	b.WriteString("    printf 'ENV1\\n'\n")
+	b.WriteString("    \"$__mcp_env_bin\"\n")
+	b.WriteString("  fi\n")
 	b.WriteString("else\n")
-	b.WriteString("  printf 'ENV1\\n'\n")
-	b.WriteString("  env\n")
+	b.WriteString("  printf 'ENVNONE\\n'\n")
 	b.WriteString("fi\n")
 	fmt.Fprintf(&b, "printf '\\n%%s\\n' %s\n", shellQuote("__MCP_END_"+token+"__"))
 	b.WriteString("exit $__mcp_rc\n")
@@ -470,8 +477,9 @@ func buildExecScript(cwd string, env map[string]string, command, token string) s
 }
 
 type trailerMeta struct {
-	cwd string
-	env map[string]string
+	cwd   string
+	env   map[string]string
+	envOK bool
 }
 
 func extractTrailer(head, tail []byte, _ string, token string) (out []byte, meta trailerMeta, ok bool) {
@@ -515,6 +523,7 @@ func parseMetaTrailer(trailer []byte) trailerMeta {
 	rest := trailer[nl+1:]
 	if bytes.HasPrefix(rest, []byte("ENV0\n")) {
 		rest = rest[len("ENV0\n"):]
+		meta.envOK = true
 		meta.env = map[string]string{}
 		for _, rec := range bytes.Split(rest, []byte{0}) {
 			if len(rec) == 0 {
@@ -533,6 +542,7 @@ func parseMetaTrailer(trailer []byte) trailerMeta {
 	}
 	if bytes.HasPrefix(rest, []byte("ENV1\n")) {
 		rest = rest[len("ENV1\n"):]
+		meta.envOK = true
 		meta.env = map[string]string{}
 		for _, line := range strings.Split(string(rest), "\n") {
 			if line == "" {
