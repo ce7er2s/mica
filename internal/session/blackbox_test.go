@@ -218,3 +218,85 @@ func TestDownloadDirectoryDropsSetuidAndFlags(t *testing.T) {
 		t.Fatalf("downloaded directory preserved setuid bit: %v", info.Mode())
 	}
 }
+
+func TestSFTPCapabilityNotPoisoned(t *testing.T) {
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(base, "sftp.log")
+	script := `#!/bin/sh
+batch=$(cat)
+printf '%s\n' "$batch" >> ` + shellQuote(logPath) + `
+case "$batch" in
+  *pwd*) exit 0 ;;
+esac
+if printf '%s' "$batch" | grep -Fq 'back\slash.txt'; then exit 1; fi
+src=$(printf '%s\n' "$batch" | sed -n 's/^get "\([^"]*\)" "\([^"]*\)"$/\1/p' | head -n 1)
+dst=$(printf '%s\n' "$batch" | sed -n 's/^get "\([^"]*\)" "\([^"]*\)"$/\2/p' | head -n 1)
+if [ -n "$src" ] && [ -n "$dst" ]; then cp -- "$src" "$dst"; exit $?; fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "sftp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	big := filepath.Join(base, "big.bin")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x", defaultInlineLimit+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(base, "small.txt")
+	if err := os.WriteFile(small, []byte("small-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backslash := filepath.Join(base, `back\slash.txt`)
+	if err := os.WriteFile(backslash, []byte("backslash-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := fakeSSHSession(t, "auto")
+
+	if _, err := s.Download(ctx, DownloadRequest{RemotePath: big}); err == nil {
+		t.Fatal("expected inline_content_too_large")
+	} else if te, ok := toolerr.As(err); !ok || te.Code != "inline_content_too_large" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !s.capabilities.SFTP {
+		t.Fatal("inline limit error must not poison SFTP capability")
+	}
+
+	res, err := s.Download(ctx, DownloadRequest{RemotePath: small})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Transfer != "sftp" || res.ContentBase64 == nil {
+		t.Fatalf("expected SFTP transfer after inline limit error: %#v", res)
+	}
+
+	localDest := filepath.Join(base, "backslash-downloaded.txt")
+	res, err = s.Download(ctx, DownloadRequest{RemotePath: backslash, LocalPath: &localDest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Transfer != "stream" {
+		t.Fatalf("expected per-file stream fallback, got %#v", res)
+	}
+	if data, err := os.ReadFile(localDest); err != nil || string(data) != "backslash-content" {
+		t.Fatalf("unexpected fallback content: %q err=%v", data, err)
+	}
+	if !s.capabilities.SFTP {
+		t.Fatal("file-specific SFTP failure must not poison session capability")
+	}
+
+	res, err = s.Download(ctx, DownloadRequest{RemotePath: small})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Transfer != "sftp" {
+		t.Fatalf("SFTP was not retried after per-file failure: %#v", res)
+	}
+}

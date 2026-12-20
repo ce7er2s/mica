@@ -106,7 +106,9 @@ redirect extracted files outside the destination. Local tar extraction uses
 and setuid/setgid bits from remote archives.
 
 Remote paths support `~` / `~/...` expansion and relative paths resolve against
-the session `cwd`.
+the session `cwd`. SFTP availability is probed separately from individual file
+operations: a per-file SFTP error falls back to stream for that transfer without
+marking SFTP unavailable for the whole session.
 
 Uploads and downloads are streamed with size limits; giant buffers are not kept
 in memory.

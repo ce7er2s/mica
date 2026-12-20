@@ -308,6 +308,20 @@ func expandLocalPaths(pattern string) ([]string, error) {
 	return []string{abs}, nil
 }
 
+func (s *Session) ensureSFTPProbedLocked(ctx context.Context) {
+	if s.sftpProbed {
+		return
+	}
+	err := s.runSFTPLocked(ctx, "pwd\n")
+	s.sftpProbed = true
+	s.capabilities.SFTP = err == nil
+}
+
+func isToolErrCode(err error, code string) bool {
+	te, ok := toolerr.As(err)
+	return ok && te.Code == code
+}
+
 func (s *Session) uploadOneLocked(ctx context.Context, localPath string, inlineData []byte, inline bool, dest, mode string, transferOverride *string) (string, error) {
 	switch s.effectiveTransfer(transferOverride) {
 	case "stream":
@@ -317,28 +331,24 @@ func (s *Session) uploadOneLocked(ctx context.Context, localPath string, inlineD
 		return "stream", nil
 	case "sftp":
 		if err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = false
 			return "", err
 		}
 		s.sftpProbed = true
 		s.capabilities.SFTP = true
 		return "sftp", nil
 	case "auto":
-		if s.sftpProbed && !s.capabilities.SFTP {
+		s.ensureSFTPProbedLocked(ctx)
+		if !s.capabilities.SFTP {
 			if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
 				return "", err
 			}
 			return "stream", nil
 		}
-		err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode)
-		if err == nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = true
+		if err := s.sftpUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err == nil {
 			return "sftp", nil
 		}
-		s.sftpProbed = true
-		s.capabilities.SFTP = false
+		// A file-specific SFTP failure must not poison the session capability;
+		// fall back to stream for this transfer and retry SFTP next time.
 		if err := s.streamUploadLocked(ctx, localPath, inlineData, inline, dest, mode); err != nil {
 			return "", err
 		}
@@ -560,26 +570,21 @@ func (s *Session) downloadOneLocked(ctx context.Context, src, localDest string, 
 		used = "stream"
 	case "sftp":
 		if err := runSFTP(); err != nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = false
 			return "", 0, err
 		}
 		s.sftpProbed = true
 		s.capabilities.SFTP = true
 		used = "sftp"
 	case "auto":
-		if s.sftpProbed && !s.capabilities.SFTP {
+		s.ensureSFTPProbedLocked(ctx)
+		if !s.capabilities.SFTP {
 			if err := runStream(); err != nil {
 				return "", 0, err
 			}
 			used = "stream"
 		} else if err := runSFTP(); err == nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = true
 			used = "sftp"
 		} else {
-			s.sftpProbed = true
-			s.capabilities.SFTP = false
 			if err := runStream(); err != nil {
 				return "", 0, err
 			}
@@ -603,26 +608,24 @@ func (s *Session) downloadInlineLocked(ctx context.Context, src string, limit in
 	case "sftp":
 		data, err := s.sftpDownloadInlineLocked(ctx, src, limit)
 		if err != nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = false
 			return nil, "", err
 		}
 		s.sftpProbed = true
 		s.capabilities.SFTP = true
 		return data, "sftp", nil
 	case "auto":
-		if s.sftpProbed && !s.capabilities.SFTP {
+		s.ensureSFTPProbedLocked(ctx)
+		if !s.capabilities.SFTP {
 			data, err := s.streamDownloadInlineLocked(ctx, src, limit)
 			return data, "stream", err
 		}
 		data, err := s.sftpDownloadInlineLocked(ctx, src, limit)
 		if err == nil {
-			s.sftpProbed = true
-			s.capabilities.SFTP = true
 			return data, "sftp", nil
 		}
-		s.sftpProbed = true
-		s.capabilities.SFTP = false
+		if isToolErrCode(err, "inline_content_too_large") {
+			return nil, "", err
+		}
 		data, err = s.streamDownloadInlineLocked(ctx, src, limit)
 		return data, "stream", err
 	default:
